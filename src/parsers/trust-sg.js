@@ -107,6 +107,7 @@ const IGNORE_SUBJECTS = [
   /interest rates/i, /plan change is confirmed/i, /payment settings have been updated/i,
   /Stocks account/i, /Trust Insure/i, /Protect Your Cash/i, /Job Scam/i,
   /UCITS ETFs/i, /Zero Commission/i, /PayNow nickname/i, /Guaranteed .* on savings/i,
+  /guaranteed [\d.]+% p\.a\./i,
   /^<ADV>/i,
 ];
 

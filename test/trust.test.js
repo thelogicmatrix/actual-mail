@@ -134,6 +134,12 @@ test('marketing mail with a dollar figure but no parser match is ignored by subj
   assert.equal(r.ignored, true);
 });
 
+test('the guaranteed-interest promo is ignored by subject (2026-11-04)', () => {
+  const r = parseTrust('Lock in S$1,000.00 and earn guaranteed interest', '<r16b>',
+    '\u{1F4B0} Earn guaranteed 2.2% p.a. interest');
+  assert.equal(r.ignored, true);
+});
+
 test('a money-bearing body with an unknown shape is REPORTED, not dropped', () => {
   assert.equal(parseTrust('You have transacted SGD 5.00 somehow new', '<r17>',
     'Yay! Some brand new alert'), null);
