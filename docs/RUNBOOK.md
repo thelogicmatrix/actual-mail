@@ -249,7 +249,8 @@ settings. Per-source state lives in `.fail-window-<src>`.
 ## The cron entries
 
 Host-agnostic does not have to mean command-free. `<deploy-dir>` holds `run.sh`, `watchdog.sh`,
-`.env`, `config.env` and `mapping.json` at the top level, with the repo clone in `src/`. Cron runs
+`.env`, `config.env`, `mapping.json` and the optional `tend.env` at the top level, with the repo clone in
+`src/`. Cron runs
 the top-level copies, not the ones in the tree.
 
 ```cron

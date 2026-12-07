@@ -8,11 +8,28 @@ Raw drops go to [backlog/INBOX.md](backlog/INBOX.md).
 
 ## Triaged
 
+- **Automatic Wise balance correction, withdrawn before release.** tend wrote a cleared
+  `Balance adjustment` for a gap up to S$1.00, read it back by id and set back whatever a budget
+  rule changed. The final review found a rule can turn the inserted row into a split, which that
+  read-back cannot see, so a wrong adjustment could stand while the run reported it corrected. The
+  check now alerts only. Bringing the write back needs a split-aware read-back (parent and
+  children, with the account balance confirming the result) and a write no rule can reshape, or
+  proof that rules cannot run on it. `ACTUAL_MAIL_ADJUST_CATEGORY` and `scripts/verify-adjust.js`
+  went with it; the latter is in git history (`git log --all -- scripts/verify-adjust.js`).
+
 - **Transient UNPARSED with no record of what.** An alert fired, the condition vanished, and
   `run.log` keeps no record of the offending message. The alert body carries it and the alert
   body is not kept, so the fix is to archive the offending subject line at the point `run.sh`
   still has it.
 - **5 disclosed nits** from the review rounds, not yet picked up.
+- **Scripted undo deletion (#10).** `actual-mail-undo` lists a run's transactions and never
+  deletes. Deleting by script needs the Actual transaction ids each run created, which
+  `addTransactions` does not return, since an `imported_id` cannot prove which run made a row.
+  Parked until there is a way to record those ids.
+- **Claim payouts with a remainder stay manual, by design.** A payout larger than every open claim
+  together (an allowance paid beside claims, say) is left with a notice rather than split, because
+  the claim payer also pays the salary and a salary credit landing while claims are open looks the
+  same. Splitting those means telling the two apart, and nothing in the row does that yet.
 - **Off-host watchdog.** The one failure neither script can report is a missing `config.env`,
   since the alert webhook lives in it. Closing this needs a checker on a different host.
   Recorded as an idea in FEATURES, not yet a committed piece of work.
@@ -41,8 +58,23 @@ Raw drops go to [backlog/INBOX.md](backlog/INBOX.md).
 
 ## Building
 
-Nothing in flight. The last shipped item was the public-release preparation: PII gate, redaction
-by config, the rename to `actual-mail`, and one package with two bins.
+Nothing in flight. The last shipped item was tend, 2026-12-07 (README, "After the import"):
+
+- the loader cleans card-descriptor payees and keeps the raw text as `imported_payee`
+- the loader adopts a hand entry that exactly one incoming row matches (same account, amount and
+  sign, within 7 days) instead of writing a second copy. Nothing is deleted, and an ambiguous match
+  imports as new with a notice
+- a relink never deletes a row that is reconciled, on or before the floor, or carries a category
+  or notes
+- a message served without a Message-ID is skipped for the run (`UNREADY`) and alerts after 3 runs
+- `actual-mail-tend` splits claim payouts into the `CLM<number>` claims they repay when exactly
+  one set fits, files refunds under the purchase they offset, and with `--balance` checks the Wise
+  SGD balance against the statement the sweep imported, alerting on any gap and writing nothing
+- `run.sh` runs tend after a writing load and on every sweep, fetches Wise over 60 days on the
+  sweep, logs `tend=[…]`, and alerts on the `notice` and `tend` channels
+
+Before it, the public-release preparation: PII gate, redaction by config, the rename to
+`actual-mail`, and one package with two bins.
 
 ## Deferred from the 2026-08-05 release DD gate
 

@@ -11,7 +11,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -117,14 +117,30 @@ const ROW = {
 // --- the Actual client, stubbed through a resolve hook ---------------------------------
 const STUB = join(TMP, 'stub-actual.mjs');
 writeFileSync(STUB, `
-export const init = async () => {};
-export const downloadBudget = async () => {};
+// STUB_INIT_LOG records the data directory each run opened.
+export const init = async ({ dataDir }) => {
+  if (process.env.STUB_INIT_LOG) {
+    const { appendFileSync } = await import('node:fs');
+    appendFileSync(process.env.STUB_INIT_LOG, dataDir + String.fromCharCode(10));
+  }
+};
+// STUB_DOWNLOAD_FAIL drives the two download-failure paths: a budget on a newer schema, and any
+// other error. STUB_SHUTDOWN_MARK makes shutdown announce itself on stderr, so a test can see
+// the order of the refusal and the shutdown; STUB_SHUTDOWN_FAIL makes it throw.
+export const downloadBudget = async () => {
+  if (process.env.STUB_DOWNLOAD_FAIL === 'schema') {
+    throw Object.assign(new Error('Could not open budget'), { code: 'invalid-schema' });
+  }
+  if (process.env.STUB_DOWNLOAD_FAIL === 'other') throw new Error('stub: download rejected');
+};
 // Transfer payees for the two mapped accounts, so a pair can actually be booked. Without them
 // the loader refuses with "no transfer payee", which is correct but means no test here could
 // ever reach the transfer path at all.
 export const getPayees = async () => [
   { id: 'xfer-a', name: 'A', transfer_acct: '00000000-0000-0000-0000-00000000000a' },
   { id: 'xfer-b', name: 'B', transfer_acct: '00000000-0000-0000-0000-00000000000b' },
+  // The payee a balance correction row carries.
+  { id: 'payee-adj', name: 'Balance adjustment' },
 ];
 // Seeded with what the budget already holds, so a test can drive the relink path: a pair whose
 // counterpart is already a transaction. STUB_DELETES records every deletion, which is how the
@@ -147,7 +163,10 @@ export const deleteTransaction = async (id) => {
 export const sync = async () => {
   if (process.env.STUB_SYNC_FAIL === '1') throw new Error('stub: sync rejected');
 };
-export const shutdown = async () => {};
+export const shutdown = async () => {
+  if (process.env.STUB_SHUTDOWN_MARK === '1') process.stderr.write('stub: shutdown' + String.fromCharCode(10));
+  if (process.env.STUB_SHUTDOWN_FAIL === '1') throw new Error('stub: shutdown rejected');
+};
 `);
 const RESOLVE = join(TMP, 'resolve.mjs');
 writeFileSync(RESOLVE, `
@@ -415,6 +434,28 @@ test('a real import that syncs cleanly reports its counts and exits 0', () => {
   assert.match(r.stderr, /imported 1 row/);
 });
 
+// --- download failures ----------------------------------------------------------------------
+
+test('a budget on a newer schema is refused by name, before the client shuts down', () => {
+  const r = run([ROW], { STUB_DOWNLOAD_FAIL: 'schema', STUB_SHUTDOWN_MARK: '1' }, { stub: true });
+  assert.equal(r.status, 1);
+  const refusal = r.stderr.search(/^actual-mail: the budget uses a newer schema/m);
+  const shutdown = r.stderr.indexOf('stub: shutdown');
+  assert.ok(refusal >= 0, r.stderr);
+  assert.ok(shutdown > refusal, `the refusal must print before shutdown:\n${r.stderr}`);
+});
+
+test('any other download error propagates through the shutdown, which is not suppressed', () => {
+  const r = run([ROW], { STUB_DOWNLOAD_FAIL: 'other', STUB_SHUTDOWN_MARK: '1' }, { stub: true });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /stub: download rejected/);
+  assert.match(r.stderr, /stub: shutdown/, 'the outer finally still shuts the client down');
+  // A shutdown that fails there is reported, not swallowed.
+  const f = run([ROW], { STUB_DOWNLOAD_FAIL: 'other', STUB_SHUTDOWN_FAIL: '1' }, { stub: true });
+  assert.notEqual(f.status, 0);
+  assert.match(f.stderr, /stub: shutdown rejected/);
+});
+
 // --- the example mapping ------------------------------------------------------------------
 
 test('mapping.example.json shows all six key shapes the README describes', () => {
@@ -606,4 +647,160 @@ test('a dry run does not clear a mirror either', () => {
   }, { stub: true });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(readFileSync(updates, 'utf8'), '', 'a dry run must not update a transaction');
+});
+
+// --- adopting a hand entry ----------------------------------------------------------------
+//
+// A transaction typed in by hand before the alert arrives carries no imported_id, so the dedupe
+// cannot see it, and the loader used to write the alert's row beside it: the same money twice.
+
+const HAND_EXISTING = JSON.stringify({
+  '00000000-0000-0000-0000-00000000000a': [
+    { id: 'hand-1', imported_id: null, amount: -318, date: '2026-07-30' },
+  ],
+});
+
+test('a real run adopts the hand entry instead of writing a second copy, and syncs', () => {
+  const updates = join(TMP, 'updates-adopt.log');
+  writeFileSync(updates, '');
+  const r = run([ROW], {
+    STUB_EXISTING: HAND_EXISTING, STUB_UPDATES: updates,
+    ACTUAL_MAIL_RECONCILED_THROUGH: '2026-07-01', ACTUAL_MAIL_DRY_RUN: '0',
+  }, { stub: true });
+  assert.equal(r.status, 0, r.stderr);
+  const [line] = readFileSync(updates, 'utf8').trim().split('\n');
+  const [id, fields] = [line.slice(0, line.indexOf(':')), JSON.parse(line.slice(line.indexOf(':') + 1))];
+  assert.equal(id, 'hand-1');
+  assert.deepEqual(fields, { imported_id: 'row-1', date: '2026-07-28',
+    imported_payee: 'TEST MERCHANT SG', cleared: true });
+  assert.doesNotMatch(r.stdout, /^WROTE /m, 'no addTransactions row for an adopted entry');
+  assert.match(r.stdout, /^ADOPTED 2026-07-28 -318 00000000-0000-0000-0000-00000000000a hand-1$/m);
+  assert.match(r.stderr, /imported 0 row\(s\), 1 adopted/);
+  assert.ok(!r.stderr.includes('hand-1') && !r.stderr.includes('318'), 'values stay off stderr');
+});
+
+test('an adoption alone still syncs, so a failed sync fails the run', () => {
+  const r = run([ROW], {
+    STUB_EXISTING: HAND_EXISTING, STUB_SYNC_FAIL: '1',
+    ACTUAL_MAIL_RECONCILED_THROUGH: '2026-07-01', ACTUAL_MAIL_DRY_RUN: '0',
+  }, { stub: true });
+  assert.notEqual(r.status, 0, 'an unsynced adoption must not exit 0');
+  assert.match(r.stderr, /stub: sync rejected/);
+});
+
+test('a dry run reports the adoption and updates nothing', () => {
+  const updates = join(TMP, 'updates-adopt-dry.log');
+  writeFileSync(updates, '');
+  const r = run([ROW], {
+    STUB_EXISTING: HAND_EXISTING, STUB_UPDATES: updates,
+    ACTUAL_MAIL_RECONCILED_THROUGH: '2026-07-01',
+  }, { stub: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(updates, 'utf8'), '', 'a dry run must not update a transaction');
+  assert.match(r.stdout, /^WOULD ADOPT 2026-07-28 -318 /m);
+  assert.doesNotMatch(r.stdout, /^ADOPTED/m);
+  assert.doesNotMatch(r.stdout, /^DRY /m, 'the adopted row is not also reported as a write');
+  assert.match(r.stderr, /1 adopted/);
+});
+
+// A balance correction row has no imported_id either, but it is not a hand entry.
+test('the Wise balance adjustment is never adopted, by its payee or by its notes', () => {
+  for (const entry of [{ payee: 'payee-adj' }, { notes: 'Wise balance correction, Actual 1.00 vs Wise 4.18' }]) {
+    const updates = join(TMP, 'updates-adopt-correction.log');
+    writeFileSync(updates, '');
+    const r = run([ROW], {
+      STUB_EXISTING: JSON.stringify({ '00000000-0000-0000-0000-00000000000a': [
+        { id: 'adj-1', imported_id: null, amount: -318, date: '2026-07-28', ...entry }] }),
+      STUB_UPDATES: updates, ACTUAL_MAIL_RECONCILED_THROUGH: '2026-07-01', ACTUAL_MAIL_DRY_RUN: '0',
+    }, { stub: true });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(readFileSync(updates, 'utf8'), '', JSON.stringify(entry));
+    assert.match(r.stdout, /^WROTE 2026-07-28 row-1$/m);
+  }
+});
+
+const TWO_HANDS = JSON.stringify({ '00000000-0000-0000-0000-00000000000a': [
+  { id: 'hand-1', imported_id: null, amount: -318, date: '2026-07-27' },
+  { id: 'hand-2', imported_id: null, amount: -318, date: '2026-07-29' },
+] });
+
+test('a row matching two hand entries is written as new, with a notice carrying no values', () => {
+  const updates = join(TMP, 'updates-adopt-ambiguous.log');
+  writeFileSync(updates, '');
+  const r = run([ROW], {
+    STUB_EXISTING: TWO_HANDS, STUB_UPDATES: updates,
+    ACTUAL_MAIL_RECONCILED_THROUGH: '2026-07-01', ACTUAL_MAIL_DRY_RUN: '0',
+  }, { stub: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(updates, 'utf8'), '', 'an ambiguous match updates nothing');
+  assert.match(r.stdout, /^WROTE 2026-07-28 row-1$/m);
+  assert.match(r.stderr, /^notice: 1 incoming row\(s\) matched hand entries ambiguously, written as new$/m);
+  assert.doesNotMatch(r.stderr, /318|hand-/);
+});
+
+test('in a dry run the ambiguity notice says the row would be written, not that it was', () => {
+  const r = run([ROW], { STUB_EXISTING: TWO_HANDS, ACTUAL_MAIL_RECONCILED_THROUGH: '2026-07-01' },
+    { stub: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr,
+    /^notice: 1 incoming row\(s\) matched hand entries ambiguously, would be written as new$/m);
+});
+
+test('two bank rows against one hand entry raise the same notice', () => {
+  const r = run([ROW, { ...ROW, id: 'row-2', date: '2026-07-30T07:24:00+08:00' }], {
+    STUB_EXISTING: JSON.stringify({ '00000000-0000-0000-0000-00000000000a': [
+      { id: 'hand-1', imported_id: null, amount: -318, date: '2026-07-29' },
+    ] }),
+    ACTUAL_MAIL_RECONCILED_THROUGH: '2026-07-01', ACTUAL_MAIL_DRY_RUN: '0',
+  }, { stub: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /^notice: 2 incoming row\(s\) matched hand entries ambiguously, written as new$/m);
+});
+
+// --- a dry run opens a throwaway copy of the budget -------------------------------------------
+// The client syncs a cached budget when it opens it and again at shutdown, so a dry run over
+// ACTUAL_DATA_DIR could upload changes an earlier run left pending there. tend already isolates
+// its dry run this way; the loader now does too.
+function initDirOf(env) {
+  const log = join(TMP, `init-${Math.random().toString(36).slice(2)}.log`);
+  writeFileSync(log, '');
+  const r = run([ROW], { STUB_INIT_LOG: log, ACTUAL_MAIL_RECONCILED_THROUGH: '2026-07-01', ...env }, { stub: true });
+  return { r, dir: readFileSync(log, 'utf8').trim() };
+}
+
+test('a dry run opens the budget in a fresh temporary directory, and removes it', () => {
+  const { r, dir } = initDirOf({});
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(dir, 'init was called');
+  const cache = join(TMP, 'cache');
+  assert.notEqual(dir, cache);
+  assert.ok(!dir.startsWith(cache), dir);
+  assert.ok(!existsSync(dir), `${dir} was left behind`);
+});
+
+test('a real run opens the configured data directory', () => {
+  const { r, dir } = initDirOf({ ACTUAL_MAIL_DRY_RUN: '0' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(dir, join(TMP, 'cache'));
+});
+
+for (const fail of ['other', 'schema']) {
+  test(`a dry run whose download fails (${fail}) still removes its temporary directory`, () => {
+    const { r, dir } = initDirOf({ STUB_DOWNLOAD_FAIL: fail });
+    assert.notEqual(r.status, 0);
+    assert.ok(dir, 'init was called');
+    assert.ok(!existsSync(dir), `${dir} was left behind`);
+  });
+}
+
+// --- a mapping that is not JSON ----------------------------------------------------------------
+// The parser's message quotes the input, and mapping.json holds account ids. stderr is the alert
+// body, so it gets the fixed line and the parser's text goes to stdout.
+test('a mapping that is not JSON: a fixed line on stderr, the parser detail on stdout', () => {
+  const bad = join(TMP, 'mapping-bad.json');
+  writeFileSync(bad, '{"0000": leaky-account-9}');
+  const r = run([ROW], { ACTUAL_MAIL_MAPPING: bad });
+  assert.equal(r.status, 1);
+  assert.equal(r.stderr.trim(), 'actual-mail: mapping.json is not valid JSON, the detail is on stdout');
+  assert.match(r.stdout, /not valid JSON/);
 });

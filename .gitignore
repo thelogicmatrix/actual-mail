@@ -23,6 +23,8 @@ work-*
 .superpowers/
 
 config.env
+# tend.env names a payer and categories, which are personal.
+tend.env
 runs/
 private.local.json
 

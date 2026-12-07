@@ -11,7 +11,7 @@
 # Deliberately plain `docker run`, not `docker compose` — the Unraid host this is written
 # for has no compose plugin (`docker: unknown command: docker compose`, checked 2026-07-28).
 #
-# Install: copy this, .env, config.env and mapping.json into $HERE, build the image once
+# Install: copy this, .env, config.env and mapping.json (and tend.env, optional) into $HERE, build the image once
 # with `docker build -t actual-mail /path/to/repo`, then cron this script.
 #
 # That tag is not decoration: it is the default IMAGE below, so building under any other name
@@ -169,10 +169,11 @@ log_run() {
   [ "$CATCHUP_CAPPED" = "1" ] && REASON="${REASON:+$REASON | }catch-up capped at ${MAX_CATCHUP_DAYS}d, older rows not fetched"
   [ -n "${PRUNE_NOTE:-}" ] && REASON="${REASON:+$REASON | }$PRUNE_NOTE"
   [ -n "${MANIFEST_NOTE:-}" ] && REASON="${REASON:+$REASON | }$MANIFEST_NOTE"
-  printf '%s mode=%s window=%sd extract=%s load=%s%s%s%s\n' \
+  # tend= is absent when tend did not run, its count line when it did, and `1` when it failed.
+  printf '%s mode=%s window=%sd extract=%s load=%s%s%s%s%s\n' \
     "$(date -Is)" "$([ "$SWEEP" = "1" ] && echo sweep || echo hourly)" \
     "$WINDOW_DAYS" "${EXTRACT_RC:-aborted}" "${LOAD_RC:-n/a}" \
-    "${COUNTS:+ counts=[$COUNTS]}" "${REASON:+ reason=[$REASON]}" \
+    "${COUNTS:+ counts=[$COUNTS]}" "${TEND:+ tend=[$TEND]}" "${REASON:+ reason=[$REASON]}" \
     "${DETAIL:+ detail=[$DETAIL]}" >>"$RUNS/run.log"
   # Beat only on a run that actually worked. An aborted start (missing .env, quoted value)
   # leaves EXTRACT_RC unset and must read as down, not as silence — the monitor turning red
@@ -208,9 +209,11 @@ log_run() {
     # empty-sweep anomaly again, whatever the cadence, so it does not count as covering the gap.
     touch -d "@$RUN_START" "$HERE/.last-clean"
   fi
-  rm -f "$ERR"
+  rm -f "$ERR" "$ERR.tend" "$ERR.notice"
 }
 COUNTS=""
+TEND=""
+NOTICE_DUE=0
 PRUNE_NOTE=""
 MANIFEST_NOTE=""
 REASON=""
@@ -281,7 +284,8 @@ fail_reason() {   # fail_reason <errfile>
   # message said invalid-schema.
   [ -n "$r" ] || r="$(grep -m1 -E '^actual-mail: ' "$1" 2>/dev/null)"
   [ -n "$r" ] || r="$(grep -m1 -E '^[A-Za-z]*Error( \[[A-Z_]+\])?: ' "$1" 2>/dev/null)"
-  [ -n "$r" ] || r="$(grep -vE '^[0-9]+ (row|message)\(s\)' "$1" 2>/dev/null | head -1)"
+  # UNREADY is skipped like the counting lines: it is not a fault, and is handled on its own channel.
+  [ -n "$r" ] || r="$(grep -vE '^[0-9]+ (row|message)\(s\)|^UNREADY ' "$1" 2>/dev/null | head -1)"
   printf '%s' "$(printf '%s' "$r" | tr -d ',' | tr -s ' ' | cut -c1-120)"
 }
 
@@ -395,30 +399,42 @@ streak_gate() {   # streak_gate <errfile>
 # escaper that stripped quotes and backticks and left the newlines that actually break it.
 # The status code is checked too, so a rejected alert is recorded instead of lost — and does not
 # count against the repeat budget, because a failure nobody received has not been reported.
+#
+# The optional fourth argument is a body this script composed from lines that are already safe to
+# send (the `notice: ` lines), used as written instead of fail_reason's one cut line. Its fingerprint
+# is then taken over the whole errfile, untrimmed, so no line of the set falls outside it.
 alert() {
   [ -n "${ALERT_WEBHOOK_URL:-}" ] || return 0
   local body signature fingerprint slot payload code
-  # The BODY is the curated reason, never the raw stderr. This goes to a third party that retains
-  # it indefinitely, and the stderr it used to carry was whatever the two binaries -- and every
-  # library beneath them -- chose to print. That was account digits and pot names until the loader
-  # was fixed at the source, and in the general case it is the contents of any uncaught stack
-  # trace. Auditing every message a dependency might emit is not a property that stays true, so
-  # the shape is inverted: only text this script composed itself leaves the host.
-  #
-  # The FINGERPRINT still reads the full stderr. It never leaves the box, so precision there is
-  # free, and taking it from the curated line instead would fold two distinct faults with the same
-  # reason into one budget slot.
-  body="$(fail_reason "$3")"
-  # An uncaught exception's message is library text, not ours, and can name budget ids (an
-  # account with no transfer payee throws with its id). run.log keeps the message. The webhook
-  # gets the class only.
-  if [[ "$body" =~ ^([A-Za-z]*Error)(\ \[[A-Z_]+\])?:\  ]]; then
-    body="${BASH_REMATCH[1]} (uncaught, the message is in runs/run.log)"
-  fi
-  [ -n "$body" ] || body='no recognisable reason line'
-  body="$body
+  if [ -n "${4:-}" ]; then
+    body="$4"
+    signature="$(cat "$3")"
+  else
+    # The BODY is the curated reason, never the raw stderr. This goes to a third party that retains
+    # it indefinitely, and the stderr it used to carry was whatever the two binaries -- and every
+    # library beneath them -- chose to print. That was account digits and pot names until the loader
+    # was fixed at the source, and in the general case it is the contents of any uncaught stack
+    # trace. Auditing every message a dependency might emit is not a property that stays true, so
+    # the shape is inverted: only text this script composed itself leaves the host.
+    #
+    # The FINGERPRINT still reads the full stderr. It never leaves the box, so precision there is
+    # free, and taking it from the curated line instead would fold two distinct faults with the same
+    # reason into one budget slot.
+    body="$(fail_reason "$3")"
+    # An uncaught exception's message is library text, not ours, and can name budget ids (an
+    # account with no transfer payee throws with its id). run.log keeps the message. The webhook
+    # gets the class only.
+    if [[ "$body" =~ ^([A-Za-z]*Error)(\ \[[A-Z_]+\])?:\  ]]; then
+      body="${BASH_REMATCH[1]} (uncaught, the message is in runs/run.log)"
+    fi
+    [ -n "$body" ] || body='no recognisable reason line'
+    body="$body
 (full output stays on the host, in runs/run.log and this run's stderr)"
-  signature="$(grep -vE '^[0-9]+ (row|message)\(s\)' "$3" | tail -c 1200)"
+    # UNREADY lines come and go with Gmail's timing, not with the fault, so they stay out too.
+    # --bytes=, not `-c 1200`: on the host's GNU coreutils 9.12, `tail -c 1200` reading a pipe takes
+    # 1200 as a FILE name and fails, so the signature was always empty and every fingerprint was the label.
+    signature="$(grep -vE '^[0-9]+ (row|message)\(s\)|^UNREADY ' "$3" | tail --bytes=1200)"
+  fi
   fingerprint="$(printf '%s %s' "$2" "$signature" | md5sum | cut -d' ' -f1)"
   slot="$HERE/.last-alert-$1"
   if [ "$SWEEP" != "1" ] && [ "$fingerprint" = "$(cat "$slot" 2>/dev/null)" ]; then
@@ -458,6 +474,14 @@ forget_alerts() {
     fi
     # Same shape: a manifest that failed to save THIS run is still failing, however clean the rest.
     [ "$f" = "$HERE/.last-alert-manifest" ] && [ -n "${MANIFEST_NOTE:-}" ] && continue
+    # And a message still without a Message-ID: it rides on a clean extract, so forgetting it here
+    # would repeat the alert every hour instead of once an hour at most.
+    [ "$f" = "$HERE/.last-alert-unready" ] && [ "${UNREADY_DUE:-0}" = "1" ] && continue
+    # A notice rides on a clean run in the same way, so it is kept while this run still printed one.
+    [ "$f" = "$HERE/.last-alert-notice" ] && [ "${NOTICE_DUE:-0}" = "1" ] && continue
+    # And, like drift, only a tend that ran and succeeded can say its failure has cleared. A run that
+    # wrote nothing never ran it.
+    [ "$f" = "$HERE/.last-alert-tend" ] && { [ -z "${TEND:-}" ] || [ "$TEND" = "1" ]; } && continue
     rm -f "$f"
   done
 }
@@ -503,7 +527,10 @@ fi
 # `docker run --env-file` takes values literally, so KEY="secret" makes the quotes part of
 # the secret. The error that produces is indistinguishable from a wrong password, and the
 # opposite rule applies to `node --env-file` — so this is worth catching here, loudly.
-for f in "$HERE/.env" "$HERE/config.env"; do
+# tend.env (optional) is held to the same rule: it is read only by `docker run --env-file`.
+QUOTE_CHECKED=("$HERE/.env" "$HERE/config.env")
+[ -f "$HERE/tend.env" ] && QUOTE_CHECKED+=("$HERE/tend.env")
+for f in "${QUOTE_CHECKED[@]}"; do
   bad=$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=(".*"|'"'"'.*'"'"')$' "$f" | grep -oE '^[A-Za-z_][A-Za-z0-9_]*' | tr '\n' ' ')
   if [ -n "$bad" ]; then
     die "$f: remove the surrounding quotes from: $bad (docker --env-file keeps them as part of the value)"
@@ -541,6 +568,84 @@ docker_run() {
     "$@"
 }
 
+# tend.env holds the settings only the containers read: ACTUAL_MAIL_CLAIM_PAYER and
+# ACTUAL_MAIL_CLAIMS_CATEGORY. They are names, and a name has spaces.
+# config.env is SOURCED above, so `ACTUAL_MAIL_CLAIM_PAYER=Some Payer Ltd` there ran `Payer` as a
+# command with the variable set for it alone. This file is never sourced: docker reads it, value
+# taken literally, for the loader and tend only, the two legs that open the budget. Optional.
+TEND_ENV=()
+[ -f "$HERE/tend.env" ] && TEND_ENV=(--env-file "$HERE/tend.env")
+
+# --- Part 3: actual-mail-tend ------------------------------------------------------------
+# tend works on what is already in the budget: it files refunds, splits claim payouts and, on the
+# sweep, checks the Wise balance (--balance). So it runs after a load that wrote or adopted
+# something, and on every sweep whose extract succeeded, rows or none: the balance still needs
+# checking, and a purchase categorised by hand since the last pass is still to file. A dry run runs
+# it too, with ACTUAL_MAIL_DRY_RUN forwarded by docker_run, so the rehearsal shows its WOULD lines.
+#
+# Its failure is its own. The import already succeeded, so EXTRACT_RC, LOAD_RC, RUN_FAILED and the
+# heartbeat are left alone and catch-up still counts the run as clean. `tend=1` in run.log and the
+# `tend` channel say it. Its `notice: ` lines join the loader's in $ERR.notice.
+#
+# The balance check compares Actual with the Wise figure the sweep's own extract read
+# (WISE_BALANCE_CENTS, Part 1), passed as ACTUAL_MAIL_WISE_BALANCE_CENTS. tend never fetches its
+# own: a debit settling between the extract and a later fetch would read as a gap and be written off.
+# No figure (the Wise source failed) passes nothing, and tend says the check could not be made.
+run_tend() {
+  local args=() env=() rc
+  [ "$SWEEP" = "1" ] && args=(--balance)
+  [ "$SWEEP" = "1" ] && [ -n "${WISE_BALANCE_CENTS:-}" ] \
+    && env=(-e "ACTUAL_MAIL_WISE_BALANCE_CENTS=$WISE_BALANCE_CENTS")
+  # stdout passes through like the loader's. stdin is closed: tend reads nothing from it.
+  docker_run ${TEND_ENV[@]+"${TEND_ENV[@]}"} ${env[@]+"${env[@]}"} \
+    --entrypoint node "$IMAGE" /app/bin/actual-mail-tend.js \
+    ${args[@]+"${args[@]}"} </dev/null 2>"$ERR.tend"
+  rc=$?
+  cat "$ERR.tend" >&2
+  # With the Wise source down, the balance could not be checked because of a fault already reported
+  # on its own gated channel, so that one notice is dropped here: alerting it would bypass the
+  # streak gate a resolver blip is held by, and add a second reason to run.log. Wise up but no
+  # figure (an extract that printed no balance) keeps it: nothing else says so.
+  if [ "${WISE_FAILED:-0}" = "1" ]; then
+    grep -E '^notice: ' "$ERR.tend" | grep -vxF 'notice: Wise balance could not be checked' >>"$ERR.notice"
+  else
+    grep -E '^notice: ' "$ERR.tend" >>"$ERR.notice"
+  fi
+  if [ $rc -eq 0 ]; then
+    TEND="$(grep -E '^tend: ' "$ERR.tend" | tail -1)"
+  else
+    TEND="1"
+    REASON="${REASON:+$REASON | }tend: $(fail_reason "$ERR.tend")"
+    alert tend "tend failed (rc=$rc), the import stands" "$ERR.tend"
+  fi
+  rm -f "$ERR.tend"
+}
+
+# send_notices -- one alert carrying every `notice: ` line this run printed, loader's and tend's.
+#
+# The lines are composed for this channel (a reason, never an amount or a row), so they are sent as
+# written, one per line and de-duplicated, rather than through fail_reason, whose one 120-char line
+# without commas cut a second notice off entirely. Capped at NOTICE_LINES_MAX with a closing count;
+# the fingerprint covers the whole set, so a different notice anywhere in it is news within the hour
+# and the same set is not repeated until the sweep. Information, not failure: the heartbeat stays
+# up. Called on every exit path that follows the load, so a notice is never dropped by an exit.
+NOTICE_LINES_MAX=10
+send_notices() {
+  [ -s "$ERR.notice" ] || return 0
+  local body n
+  NOTICE_DUE=1
+  body="$(awk '!seen[$0]++' "$ERR.notice")"
+  n="$(printf '%s\n' "$body" | wc -l)"
+  if [ "$n" -gt "$NOTICE_LINES_MAX" ]; then
+    body="$(printf '%s\n' "$body" | head -n "$NOTICE_LINES_MAX")
+and $((n - NOTICE_LINES_MAX)) more"
+  fi
+  # run.log keeps the first and the count, on its one line.
+  REASON="${REASON:+$REASON | }$(printf '%s\n' "$body" | head -n 1 | tr -d ',' | cut -c1-120)"
+  [ "$n" -gt 1 ] && REASON="$REASON (+$((n - 1)) more)"
+  alert notice "notice" "$ERR.notice" "$body"
+}
+
 # --- Part 1: mail + Wise -> rows -------------------------------------------------------
 # The sweep's 7-day window is generous against the reconciliation floor, which is what
 # actually decides what gets written. The hourly window is 1 day because it only has to
@@ -553,10 +658,28 @@ docker_run() {
 # failed early (docker down, image missing) destroyed that day's only complete record of
 # what was extracted — while the comment above claimed the archive was there to answer
 # exactly that question afterwards.
+#
+# The sweep also reaches Wise alone back 60 days (ACTUAL_MAIL_WISE_WINDOW_DAYS), so a Wise row the
+# feed once dropped is imported on the next sweep. Dedupe makes the overlap free. Mail keeps the
+# run's own window.
 TMPOUT="$(mktemp)"
+WISE_SINCE=()
+[ "$SWEEP" = "1" ] && WISE_SINCE=(--wise-since "$(date -d "${ACTUAL_MAIL_WISE_WINDOW_DAYS:-60} days ago" +%F)")
 docker_run "$IMAGE" --since "$(date -d "$WINDOW_DAYS days ago" +%F)" --format jsonl --source all \
-  >"$TMPOUT" 2>"$ERR"
+  ${WISE_SINCE[@]+"${WISE_SINCE[@]}"} >"$TMPOUT" 2>"$ERR"
 EXTRACT_RC=$?
+# The extract prints `WISE_BALANCE_CENTS <n>`, the SGD end balance of the Wise statement it read,
+# only when its Wise source succeeded. The sweep keeps it for tend's balance check (Part 3). Every
+# run then takes the line out of $ERR: it is a value, and $ERR feeds the alert body and its
+# fingerprint, which a balance that moves every run would make news every hour.
+WISE_BALANCE_CENTS=""
+[ "$SWEEP" = "1" ] \
+  && WISE_BALANCE_CENTS="$(grep -E '^WISE_BALANCE_CENTS -?[0-9]+$' "$ERR" | tail -1 | cut -d' ' -f2)"
+sed -i '/^WISE_BALANCE_CENTS /d' "$ERR"
+# Whether the Wise source itself failed this run. That failure has its own channel, the extract
+# alert behind the streak gate, so tend's could-not-check notice would only repeat it ungated.
+WISE_FAILED=0
+grep -q '^SOURCE FAILED wise' "$ERR" 2>/dev/null && WISE_FAILED=1
 # PRODUCED records whether THIS run extracted anything, which is not the same question as
 # "does $OUT exist". $OUT is shared by every hourly run of the day, so a run that extracted
 # nothing used to find the previous run's archive still sitting there, load it again, and copy
@@ -592,6 +715,17 @@ else
   rm -f "$TMPOUT"
 fi
 
+# The unparsed record (why it exists: the comment inside the failure block below) also takes
+# `UNREADY uid=<uid>`, a message Gmail served before its Message-ID was in place and skipped this
+# run. Part 1 exits 0 for that, so the capture sits outside the failure block. UNPARSED stays gated
+# on a non-zero exit, the only time Part 1 prints it.
+UNPARSED_PAT='^UNREADY '
+[ $EXTRACT_RC -ne 0 ] && UNPARSED_PAT="UNPARSED|matched no parser|$UNPARSED_PAT"
+if grep -qE "$UNPARSED_PAT" "$ERR" 2>/dev/null; then
+  grep -E "$UNPARSED_PAT" "$ERR" \
+    | sed "s/^/$(date -Is) /" >>"$RUNS/unparsed.log"
+fi
+
 # Part 1 writes its good rows before setting a non-zero code, so an unrecognised email
 # must be shouted about WITHOUT discarding the batch that parsed correctly.
 #
@@ -620,10 +754,8 @@ if [ $EXTRACT_RC -ne 0 ]; then
   # format"). The id is enough to fetch the message by hand and is the reason this is a fix rather
   # than a second copy of the alert. Host-side either way -- alert() sends the curated reason and
   # never the stderr behind it.
-  if grep -qE 'UNPARSED|matched no parser' "$ERR" 2>/dev/null; then
-    grep -E 'UNPARSED|matched no parser' "$ERR" \
-      | sed "s/^/$(date -Is) /" >>"$RUNS/unparsed.log"
-  fi
+  #
+  # The write itself is just above this block, before the streak gate.
   if streak_gate "$ERR"; then
     alert extract "extract exited $EXTRACT_RC (see below)" "$ERR"
   else
@@ -631,6 +763,35 @@ if [ $EXTRACT_RC -ne 0 ]; then
     # waits, so a blip costs a log line instead of a message.
     REASON="$REASON quiet[$STREAK_NOTE]"
   fi
+fi
+
+# A message without a Message-ID yet (UNREADY above) is skipped and fetched again next run, which
+# is normally the end of it: Gmail filled the header in within a minute on 2026-12-07. One that
+# stays unready never reaches the budget and fails nothing, so it is counted here per uid, and a
+# third run in a row alerts. A uid not seen this run has settled or left the window, so its count
+# goes. The alert body is this script's own line: the uid stays on the host, in unparsed.log.
+UNREADY_ALERT_AFTER=3
+UNREADY_SEEN="$(grep -oE '^UNREADY uid=[0-9]+' "$ERR" 2>/dev/null | cut -d= -f2 | LC_ALL=C sort -u)"
+for f in "$HERE"/.unready-*; do
+  [ -e "$f" ] || continue
+  printf '%s\n' "$UNREADY_SEEN" | grep -qxF "${f##*/.unready-}" || rm -f "$f"
+done
+UNREADY_DUE=0
+UNREADY_DUE_UIDS=""
+for uid in $UNREADY_SEEN; do
+  n=$(( $(cat "$HERE/.unready-$uid" 2>/dev/null || echo 0) + 1 ))
+  printf '%s' "$n" >"$HERE/.unready-$uid"
+  [ "$n" -ge "$UNREADY_ALERT_AFTER" ] && { UNREADY_DUE=1; UNREADY_DUE_UIDS="$UNREADY_DUE_UIDS $uid"; }
+done
+if [ "$UNREADY_DUE" = "1" ]; then
+  REASON="${REASON:+$REASON | }unready: a message has had no Message-ID for $UNREADY_ALERT_AFTER runs"
+  # The second line names the due uids. alert() sends only the first line (fail_reason), but its
+  # fingerprint reads the whole file, so a different stuck message is news while the same one
+  # stays deduped. One shared fingerprint swallowed a second message due the run after the first.
+  printf 'a mail message has had no Message-ID for %s runs\ndue:%s\n' \
+    "$UNREADY_ALERT_AFTER" "$UNREADY_DUE_UIDS" >"$ERR.unready"
+  alert unready "a mail message has no Message-ID" "$ERR.unready"
+  rm -f "$ERR.unready"
 fi
 
 if [ "$PRODUCED" -eq 0 ]; then
@@ -658,15 +819,23 @@ if [ "$PRODUCED" -eq 0 ]; then
     SWEEP_EMPTY=1
     # Not a non-zero exit: nothing is broken, and failing the run would make `extract=0` mean
     # two different things. The alert and the down-beat are the signal.
+    #
+    # No rows to load, but the sweep's balance check and filing pass still run (Part 3).
+    : >"$ERR.notice"
+    run_tend
+    send_notices
   fi
   exit $EXTRACT_RC
 fi
 
 # --- Part 2: rows -> Actual ------------------------------------------------------------
 LOADOUT="$(mktemp)"
-docker_run --entrypoint node "$IMAGE" /app/bin/actual-mail-load.js \
+docker_run ${TEND_ENV[@]+"${TEND_ENV[@]}"} --entrypoint node "$IMAGE" /app/bin/actual-mail-load.js \
   <"$OUT" >"$LOADOUT" 2>"$ERR"
 LOAD_RC=$?
+# The loader's `notice: ` lines, taken now, before any exit below can drop them. Every exit from
+# here on calls send_notices; tend's lines are added to the same file.
+grep -E '^notice: ' "$ERR" >"$ERR.notice"
 # The loader names each transaction it wrote as `WROTE <date> <imported_id>`. Those lines are this
 # run's manifest, the input actual-mail-undo needs: the archive cannot serve, because it also holds
 # rows earlier runs wrote. Saved before LOAD_RC is looked at, because a load that failed partway
@@ -692,6 +861,7 @@ if [ $LOAD_RC -ne 0 ]; then
   REASON="${REASON:+$REASON | }load: $(fail_reason "$ERR")"
   alert load "load failed (rc=$LOAD_RC)" "$ERR"
   cat "$ERR" >&2
+  send_notices
   exit $LOAD_RC
 fi
 
@@ -709,26 +879,38 @@ if grep -q '^dry run:' "$ERR"; then
   DRY_RUN_HELD=1
   alert load "ACTUAL_MAIL_DRY_RUN=1 is set — nothing is being written to the budget" "$ERR"
   # Non-zero, unlike the sweep-empty guard: that one reports a period with no transactions in it,
-  # this one reports a deployment that is not doing its job at all.
-  exit 2
+  # this one reports a deployment that is not doing its job at all. The exit waits until tend has
+  # rehearsed too (below).
 fi
 
-# Carried into run.log by the exit trap. "extract=0 load=0" alone cannot tell a healthy run
-# apart from one where a stale reconciliation floor silently discarded everything.
-COUNTS="$(grep -E '^imported ' "$ERR" | tail -1)"
+if [ "$DRY_RUN_HELD" = "0" ]; then
+  # Carried into run.log by the exit trap. "extract=0 load=0" alone cannot tell a healthy run
+  # apart from one where a stale reconciliation floor silently discarded everything.
+  COUNTS="$(grep -E '^imported ' "$ERR" | tail -1)"
 
-# The Actual server is ahead of this image's client (src/load/version.js). Loads still work until
-# a newer client migrates the budget, so the heartbeat stays up and the run is not failed. The
-# warning is the only window to rebuild before the outage, so it alerts, once an hour at most like
-# any standing fault, and again at every sweep.
-DRIFT=0
-if grep -q '^version drift:' "$ERR"; then
-  DRIFT=1
-  grep -m1 '^version drift:' "$ERR" >"$ERR.drift"
-  REASON="${REASON:+$REASON | }drift: $(fail_reason "$ERR.drift")"
-  alert drift "the Actual server is newer than this image's client" "$ERR.drift"
-  rm -f "$ERR.drift"
+  # The Actual server is ahead of this image's client (src/load/version.js). Loads still work until
+  # a newer client migrates the budget, so the heartbeat stays up and the run is not failed. The
+  # warning is the only window to rebuild before the outage, so it alerts, once an hour at most like
+  # any standing fault, and again at every sweep.
+  DRIFT=0
+  if grep -q '^version drift:' "$ERR"; then
+    DRIFT=1
+    grep -m1 '^version drift:' "$ERR" >"$ERR.drift"
+    REASON="${REASON:+$REASON | }drift: $(fail_reason "$ERR.drift")"
+    alert drift "the Actual server is newer than this image's client" "$ERR.drift"
+    rm -f "$ERR.drift"
+  fi
 fi
+
+# Part 3 (run_tend, above). The loader's last count line decides: `imported N` or `N adopted` with N
+# above 0, or on a dry run `dry run: N row(s) would be written`, or the sweep.
+LOAD_LINE="$(grep -E '^(imported|dry run:) ' "$ERR" | tail -1)"
+if grep -qE '^(imported|dry run:) [1-9]|[1-9][0-9]* adopted' <<<"$LOAD_LINE" || [ "$SWEEP" = "1" ]; then
+  run_tend
+fi
+send_notices
+
+[ "$DRY_RUN_HELD" = "1" ] && exit 2
 
 [ $EXTRACT_RC -eq 0 ] && { forget_alerts "$ERR"; record_clean_run; }
 exit $EXTRACT_RC

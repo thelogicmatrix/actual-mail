@@ -22,6 +22,7 @@
   "bin": {
     "actual-mail": "bin/actual-mail.js",
     "actual-mail-load": "bin/actual-mail-load.js",
+    "actual-mail-tend": "bin/actual-mail-tend.js",
     "actual-mail-undo": "bin/actual-mail-undo.js"
   },
   "dependencies": {

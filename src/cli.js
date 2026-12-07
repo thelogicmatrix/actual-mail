@@ -39,6 +39,7 @@ const USAGE = `actual-mail — bank alert emails and Wise -> normalised transact
 Usage: actual-mail [options]
 
   --since <date>     only fetch from this date (ISO, e.g. 2026-07-01)
+  --wise-since <date>  the Wise source's own window, overriding --since for Wise only
   --format csv|jsonl output format (default csv)
   --source all|<parser-id>|wise   (ids: ${parsers.map((p) => p.id).join(', ')}, wise)
   --help
@@ -47,11 +48,13 @@ Rows go to stdout. Unrecognised messages are reported on stderr and set a
 non-zero exit code — parsed rows are still emitted.
 `;
 
-export async function main(argv = process.argv.slice(2)) {
+// `fetchers` is the seam the tests use to see which window each source was asked for.
+export async function main(argv = process.argv.slice(2), fetchers = { fetchMessages, fetchWise }) {
   let values;
   try {
     ({ values } = parseArgs({ args: argv, options: {
       since: { type: 'string' },
+      'wise-since': { type: 'string' },
       format: { type: 'string', default: 'csv' },
       source: { type: 'string', default: 'all' },
       help: { type: 'boolean', default: false },
@@ -91,16 +94,21 @@ ${USAGE}`);
   // An unparseable --since reaches the IMAP search as an Invalid Date and the Wise leg as
   // `Invalid time value`, reported as a source failure. run.sh builds this from `date -d`, so a
   // host without GNU date passes an empty string here.
-  if (values.since !== undefined && Number.isNaN(new Date(values.since).getTime())) {
-    process.stderr.write(`--since "${values.since}" is not a date (expected e.g. 2026-07-01)\n`);
-    process.exitCode = 1;
-    return;
+  for (const flag of ['since', 'wise-since']) {
+    if (values[flag] !== undefined && Number.isNaN(new Date(values[flag]).getTime())) {
+      process.stderr.write(`--${flag} "${values[flag]}" is not a date (expected e.g. 2026-07-01)\n`);
+      process.exitCode = 1;
+      return;
+    }
   }
 
   const rows = [];
   const unparsed = [];
   const failed = [];
   let ignored = 0;
+  // The SGD end balance of the Wise statement this run read, set only when the Wise source
+  // succeeded. Printed for run.sh, which hands it to tend's balance check on the sweep.
+  let wiseBalanceCents = null;
 
   // Each parser is caught independently. `--source all` used to run everything as one
   // throw-or-nothing: on 2026-07-29 a DNS blip on Wise ended the process before stdout was
@@ -112,11 +120,14 @@ ${USAGE}`);
   for (const parser of parsers) {
     if (values.source !== 'all' && values.source !== parser.id) continue;
     try {
-      const messages = fetchMessages({
+      const messages = fetchers.fetchMessages({
         host: process.env.IMAP_HOST, port: process.env.IMAP_PORT,
         user: process.env.IMAP_USER, pass: process.env.IMAP_PASSWORD,
         mailbox: process.env.IMAP_MAILBOX, from: parser.from,
         since: values.since ? new Date(values.since) : undefined,
+        // Not unparsed and not a failure: the message is skipped this run and fetched again on the
+        // next, so the exit code is untouched. run.sh counts how long a uid stays here.
+        onUnready: (uid) => process.stderr.write(`UNREADY uid=${uid} no Message-ID yet\n`),
       });
       const r = await collect(messages, parser.parse);
       rows.push(...r.rows);
@@ -138,11 +149,16 @@ ${USAGE}`);
   // missing token, because there the user has said they want it.
   if (values.source === 'wise' || (values.source === 'all' && process.env.WISE_API_TOKEN)) {
     try {
-      rows.push(...await fetchWise({
+      // The sweep widens Wise alone (--wise-since): dedupe makes the overlap free, so a row an
+      // earlier window missed is imported, while the mailbox keeps its own window.
+      let reported = null;
+      rows.push(...await fetchers.fetchWise({
         token: process.env.WISE_API_TOKEN,
-        since: values.since ?? new Date(Date.now() - 30 * 864e5).toISOString(),
+        since: values['wise-since'] ?? values.since ?? new Date(Date.now() - 30 * 864e5).toISOString(),
         until: new Date().toISOString(),
+        onSgdBalance: (cents) => { reported = cents; },
       }));
+      wiseBalanceCents = reported;
     } catch (e) {
       failed.push(`wise: ${e.message}`);
     }
@@ -155,6 +171,10 @@ ${USAGE}`);
   process.stdout.write(values.format === 'jsonl' ? toJsonl(rows) : toCsv(rows));
 
   process.stderr.write(`${rows.length} row(s), ${ignored} ignored\n`);
+  // A value on stderr, against the rule everywhere else, because stdout is the rows. run.sh takes
+  // this line out of the captured stderr before anything else reads it, so it never reaches an
+  // alert body or an alert's fingerprint.
+  if (Number.isInteger(wiseBalanceCents)) process.stderr.write(`WISE_BALANCE_CENTS ${wiseBalanceCents}\n`);
   // The Message-ID, never the subject. This stderr becomes the body of a webhook alert, and a
   // bank's alert subject carries the amount and often the merchant -- so the one place data left
   // the host was posting transaction detail to a third party that retains it indefinitely, on the

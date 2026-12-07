@@ -185,3 +185,99 @@ test('two credits booked at the same instant with different amounts stay distinc
   const [a, b] = wiseRows({ transactions: [credit(1.0), credit(2.5)] }, 'wise-sgd');
   assert.notEqual(a.id, b.id);
 });
+
+// With no `until`, every currency's statement must end at one instant, taken once, so an entry
+// booked between two statement calls is not inside one balance's window and outside another's.
+test('without until, every statement shares one end time', async () => {
+  const ends = [];
+  const realNow = Date.now;
+  let tick = Date.parse('2026-07-28T00:00:00Z');
+  Date.now = () => (tick += 1000);
+  const restore = stubFetch(async (url) => {
+    if (url.includes('/statement.json')) ends.push(new URL(url).searchParams.get('intervalEnd'));
+    if (url.endsWith('/v1/profiles')) return { ok: true, status: 200, json: async () => [{ id: 42, type: 'personal' }] };
+    if (url.includes('/balances?')) {
+      return { ok: true, status: 200, json: async () => [{ id: 6, currency: 'AUD' }, { id: 7, currency: 'SGD' },
+        { id: 8, currency: 'USD' }] };
+    }
+    return { ok: true, status: 200, json: async () => ({ transactions: [] }) };
+  });
+  try {
+    await fetchWise({ token: 't', since: '2026-07-20' });
+    assert.equal(ends.length, 3);
+    assert.equal(new Set(ends).size, 1, ends.join(' '));
+  } finally { restore(); Date.now = realNow; }
+});
+
+// --- the SGD balance, for tend's balance check ------------------------------------------------
+// The figure tend compares is the end balance of the SGD statement the extract ingested, not a
+// second fetch made later: a debit settling between the two would read as a gap and be written off.
+// The statement's endOfStatementBalance counts completed entries only, the set actual-mail imports,
+// so a pending card hold cannot look like a gap (checked live on 2026-12-07: it equals the balance
+// endpoint's amount).
+function balanceApi(statement, seen = [], { failUsd = false } = {}) {
+  return async (url) => {
+    seen.push(url);
+    if (url.endsWith('/v1/profiles')) return { ok: true, status: 200, json: async () => [{ id: 42, type: 'personal' }] };
+    if (url.includes('/balances?')) {
+      return { ok: true, status: 200,
+        json: async () => [{ id: 6, currency: 'AUD' }, { id: 7, currency: 'SGD' }, { id: 8, currency: 'USD' }] };
+    }
+    if (url.includes('currency=USD') && failUsd) return { ok: false, status: 500, json: async () => ({}) };
+    if (url.includes('currency=SGD')) return { ok: true, status: 200, json: async () => statement };
+    return { ok: true, status: 200, json: async () => ({ transactions: [] }) };
+  };
+}
+const fetchBalance = async (opts = {}) => {
+  const got = [];
+  await fetchWise({ token: 't', since: '2026-07-20', until: '2026-07-28', onSgdBalance: (c) => got.push(c), ...opts });
+  return got;
+};
+
+test('the SGD balance comes from the SGD statement the rows came from, in cents', async () => {
+  const seen = [];
+  const restore = stubFetch(balanceApi({ endOfStatementBalance: { value: 123.45, currency: 'SGD' },
+    transactions: [] }, seen));
+  try {
+    assert.deepEqual(await fetchBalance(), [12345]);
+    const statements = seen.filter((u) => u.includes('/statement.json'));
+    assert.equal(statements.length, 3, 'one statement per currency, and no second SGD fetch');
+    const sgd = statements.find((u) => u.includes('currency=SGD'));
+    assert.match(sgd, /balance-statements\/7\/statement\.json\?currency=SGD&/);
+    assert.match(sgd, /intervalStart=2026-07-20T00:00:00\.000Z&intervalEnd=2026-07-28T00:00:00\.000Z/);
+  } finally { restore(); }
+});
+
+test('the cents carry no float error', async () => {
+  // 0.29 * 100 is 28.999999999999996 in floating point.
+  for (const [value, cents] of [[0.29, 29], [-0.07, -7], [1005.1, 100510], [0, 0]]) {
+    const restore = stubFetch(balanceApi({ endOfStatementBalance: { value, currency: 'SGD' } }));
+    try { assert.deepEqual(await fetchBalance(), [cents]); } finally { restore(); }
+  }
+});
+
+test('a statement with no end balance gives no figure, and the rows still come back', async () => {
+  const restore = stubFetch(balanceApi(STATEMENT));
+  try {
+    const got = [];
+    const rows = await fetchWise({ token: 't', since: '2026-07-20', until: '2026-07-28', onSgdBalance: (c) => got.push(c) });
+    assert.deepEqual(got, []);
+    assert.equal(rows.length, 2);
+  } finally { restore(); }
+});
+
+test('a Wise source that fails after the SGD statement gives no figure', async () => {
+  const restore = stubFetch(balanceApi({ endOfStatementBalance: { value: 1, currency: 'SGD' } }, [], { failUsd: true }));
+  try {
+    const got = [];
+    await assert.rejects(() => fetchWise({ token: 't', since: '2026-07-20', onSgdBalance: (c) => got.push(c) }), /500/);
+    assert.deepEqual(got, []);
+  } finally { restore(); }
+});
+
+test('no callback, no change: fetchWise still returns its rows', async () => {
+  const restore = stubFetch(balanceApi({ ...STATEMENT, endOfStatementBalance: { value: 1, currency: 'SGD' } }));
+  try {
+    assert.equal((await fetchWise({ token: 't', since: '2026-07-20' })).length, 2);
+  } finally { restore(); }
+});

@@ -1,6 +1,11 @@
 import { baseCurrency } from './fx.js';
 import { rowId, toMinorUnits } from '../row.js';
 import { pairRows, namedAccount } from './transfers.js';
+import { cleanPayee } from '../payee.js';
+import { findAdoptions } from './adopt.js';
+
+// How far apart a bank row and the hand entry it stands for may be dated, in days, inclusive.
+const ADOPT_WINDOW_DAYS = 7;
 
 // Trust alerts carry an SGT offset (`...+08:00`), the Wise API answers in UTC (`...Z`), and
 // the calendar day used to be taken off the front of whichever string arrived. That booked
@@ -118,7 +123,10 @@ export function toActualTxn(row, fx = null) {
   return {
     date: txnDate,
     amount,
-    payee_name: row.payee,
+    // Cleaned for display, raw kept as imported_payee so rules matching the bank's text still
+    // fire. The transfer branches in loadRows swap payee_name for a transfer payee id.
+    payee_name: cleanPayee(row.payee),
+    imported_payee: row.payee,
     imported_id: row.id,
     // The alert IS the bank confirming the transaction, so these land cleared. FX rows are
     // still estimates and say so in their note — cleared means "the bank did this", not
@@ -130,7 +138,7 @@ export function toActualTxn(row, fx = null) {
 
 export async function loadRows(rows, mapping, api, rateLookup = () => null, opts = {}) {
   const { reconciledThrough = null, transferPayeeFor = null, onTransfer = () => {},
-          onDelete = () => {} } = opts;
+          onDelete = () => {}, onAdopt = () => {}, correctionPayees = new Set() } = opts;
   const byAccount = new Map();
   const legacyIds = new Map();
   let converted = 0;
@@ -214,6 +222,14 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
   const seen = new Set();
   const seenInAccount = new Map();
   const present = new Map();
+  // Every transaction each account returned, hand entries included, for adoption below. The read
+  // is widened by the adoption window on both sides because a hand entry is typed when the money
+  // moves and the bank's row can carry a different day: a refund typed on the 27th whose alert
+  // says the 22nd is outside a range built from the rows alone. Widening only adds rows to the
+  // dedupe sets, and an id is deterministic, so a row found further out is still the same row.
+  const accountTxns = new Map();
+  const shiftDay = (ymd, days) => new Date(Date.parse(`${ymd}T00:00:00Z`)
+    + days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   // One read per MAPPED account, not per written-to account: an account with nothing to write
   // this run is exactly where a mirrored leg hides. No rows means no reads at all, rather than
   // asking the API for a date range this run has no dates for.
@@ -229,7 +245,10 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
   // the accounts being written to, plus the transfer target of every detected transfer.
   for (const accountId of dates.length ? new Set(Object.values(mapping).filter(Boolean)) : []) {
     const local = new Set();
-    for (const t of await api.getTransactions(accountId, dates[0], dates.at(-1))) {
+    const txnsHere = await api.getTransactions(accountId,
+      shiftDay(dates[0], -ADOPT_WINDOW_DAYS), shiftDay(dates.at(-1), ADOPT_WINDOW_DAYS));
+    accountTxns.set(accountId, txnsHere);
+    for (const t of txnsHere) {
       if (!t.imported_id) continue;
       const id = String(t.imported_id);
       local.add(id);
@@ -238,8 +257,11 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
       // already here has to delete that row and must first know whether it is safe to: a
       // reconciled row is one the human has balanced, and a row that is already a transfer is
       // not stale at all. Both parts of a joined id point at the same object.
-      const info = { txnId: t.id, accountId, full: id,
+      const info = { txnId: t.id, accountId, full: id, date: t.date,
         reconciled: Boolean(t.reconciled), isTransfer: Boolean(t.transfer_id),
+        // Categorised or annotated: someone (or a rule they wrote) filed it, and a relink delete
+        // would throw that away. Whitespace-only notes are not a note.
+        touched: Boolean(t.category) || Boolean(t.notes && String(t.notes).trim()),
         // A split parent is returned grouped and deleting it deletes every child with it, so the
         // categories the human typed go too. Not money, but not ours to throw away either.
         isSplit: Boolean(t.is_parent || t.subtransactions?.length),
@@ -357,10 +379,10 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
     // change and silently declines to create the counterpart, which cost a live 2.53 on
     // 2026-08-28 before it was noticed.
     //
-    // Refused, and left to the old reporting, when any leg present is reconciled (the human has
-    // balanced that period, and a delete would unbalance it) or is already part of a transfer
-    // (it is not stale). Both are deliberately conservative: the cost of reporting is a missing
-    // link, the cost of deleting the wrong row is money.
+    // Refused, and left to the old reporting, whenever the row present is settled or a person has
+    // touched it — reconciled, dated on or before the floor, categorised, carrying notes — or is
+    // already part of a transfer (it is not stale). All deliberately conservative: the cost of
+    // reporting is a missing link, the cost of deleting the wrong row is money or someone's work.
     const at = (id) => present.get(id) ?? [];
     const stale = [...new Set([out.id, into.id].flatMap(at))];
 
@@ -386,6 +408,13 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
     const safe = stale.every((e) => (
       !e.isTransfer            // already linked, so not stale at all
       && !e.reconciled         // the human balanced that period; a delete unbalances it
+      // Settled history by the floor's own definition, whatever the flag says. The dedupe read
+      // reaches a week behind the earliest row, so a leg in that history can be found here.
+      && !(reconciledThrough && e.date && e.date <= reconciledThrough)
+      // A person's work: a category or a note goes with the row and nothing brings it back. This
+      // is also what keeps an ADOPTED hand entry safe — it carries the leg's imported_id after
+      // adoption, so a later run seeing both legs would otherwise find it here as the stale leg.
+      && !e.touched
       && !e.isSplit            // deleting the parent deletes the categories they typed
       && !e.full.includes('+') // a joined id stands for TWO source rows, not this one
       && !e.scheduled          // deleting it re-opens the schedule as unpaid
@@ -418,6 +447,13 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
     return false;
   });
 
+  // Every row pairRows matched as one leg of a transfer, in either pass, whether or not the pair
+  // was booked. A refused pair's legs go through below as ordinary rows with no transfer payee, but
+  // they are still a transfer's legs, never the bank's copy of a hand entry, so adoption skips them
+  // (the transaction objects are collected in `notAdoptable` as they are built).
+  const pairedLegs = new Set([...pairs, ...all.pairs].flatMap(({ out, into }) => [out.id, into.id]));
+  const notAdoptable = new Set();
+
   // The written leg's target and partner, and the set of legs Actual will create for us.
   const pairedOut = new Map(booked.map(({ out, into }) => [out.id, into]));
   const suppressed = new Set([...booked.map(({ into }) => into.id), ...alreadyLinked]);
@@ -443,12 +479,15 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
     if (fx) converted += 1;
 
     const txn = toActualTxn(row, fx);
+    if (pairedLegs.has(row.id)) notAdoptable.add(txn);
     if (row.type === 'pot_transfer') {
       // The pot is its own Actual account, so this is a transfer between two accounts, not
       // a spend. Actual links both sides when the payee is the target's transfer payee.
       const potAccountId = mapping[`pot:${row.payee}`];
       if (!potAccountId) throw new Error(`no Actual account mapped for pot "${row.payee}"`);
+      // imported_payee goes too: Actual runs payee rules on it, and a transfer is not a merchant.
       delete txn.payee_name;
+      delete txn.imported_payee;
       txn.payee = transferPayeeFor(potAccountId);
     } else if (canTransfer) {
       // Two ways to know this row is an internal transfer, and both are needed because the
@@ -483,6 +522,7 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
       // A payee naming the row's OWN account is not a transfer, it is a note to self.
       if (targetId && targetId !== accountId) {
         delete txn.payee_name;
+        delete txn.imported_payee;
         txn.payee = transferPayeeFor(targetId);
         // Both ids, so the leg Actual creates for us — which carries no imported_id of its
         // own — cannot come back as a standalone duplicate on the next run.
@@ -525,6 +565,8 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
   // same row and nothing else, and what it skips it counts out loud.
   let imported = 0;
   let alreadyPresent = 0;
+  let adopted = 0;
+  let adoptAmbiguous = 0;
   try {
     // Before any write, so the transfer's mirrored leg cannot land beside the row it replaces.
     // Inside the try, because a delete that succeeds and a write that then fails is exactly the
@@ -551,14 +593,41 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
         return true;
       });
       alreadyPresent += txns.length - fresh.length;
+      // A hand entry typed before the alert arrived is the same money with no imported_id, so
+      // the dedupe above cannot see it and the row would be written beside it as a second copy.
+      // Stamp the row's id onto the hand entry instead, which the next run's dedupe then sees.
+      // Never a delete, and the human's payee, category and notes are left as they typed them.
+      // Transfer rows (a `payee` set to a transfer payee) never enter: the transfer paths own
+      // them, and a mirrored leg is not a hand entry. Nor does any leg pairRows matched, booked or
+      // not (`notAdoptable` above), nor tend's balance correction (adopt.js). Needs
+      // updateTransaction for the same reason
+      // the mirror pass does: an external caller may pass an api without it. The dry-run sink
+      // carries it inert, so a rehearsal reaches this same code and only reports.
+      const adoptedHere = new Set();
+      if (canClear) {
+        const found = findAdoptions(fresh.filter((t) => !t.payee && !notAdoptable.has(t)),
+          accountTxns.get(accountId) ?? [],
+          { floor: reconciledThrough, windowDays: ADOPT_WINDOW_DAYS, correctionPayees });
+        for (const { txn, hand } of found.adopt) {
+          await api.updateTransaction(hand.id, { imported_id: txn.imported_id, date: txn.date,
+            imported_payee: txn.imported_payee, cleared: true });
+          adoptedHere.add(txn);
+          adopted += 1;
+          onAdopt({ txn, hand, accountId });
+        }
+        // Left as ordinary imports. A guess between two candidates is how a hand entry gets
+        // stamped with the wrong bank row, and a duplicate is the lesser fault.
+        adoptAmbiguous += found.ambiguous.length;
+      }
+      const written = fresh.filter((t) => !adoptedHere.has(t));
       // runTransfers defaults to false, and without it a pot move debits the main account
       // and the pot side is never created — money that leaves and arrives nowhere.
-      if (fresh.length) await api.addTransactions(accountId, fresh, { runTransfers: true });
-      imported += fresh.length;
+      if (written.length) await api.addTransactions(accountId, written, { runTransfers: true });
+      imported += written.length;
       // After the write, so `transfers` means "made this run" and the run log names a movement
       // of money exactly when one happened. A throw above reports nothing, matching the rows
       // that never landed.
-      for (const t of fresh) {
+      for (const t of written) {
         const to = transferTo.get(t);
         if (!to) continue;
         transfers += 1;
@@ -597,7 +666,9 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
     // `|| toDelete.length`: deletes run BEFORE the writes, so a write that throws leaves
     // `imported` at zero with a deletion already applied to the local cache. Gating the sync
     // on the write count meant the one case this catch exists for was the one it skipped.
-    if ((imported > 0 || toDelete.length) && typeof api.sync === 'function') {
+    // `|| adopted`: an adoption is an update already applied to the local cache, so the next
+    // run's dedupe would see its imported_id there whether or not the server ever did.
+    if ((imported > 0 || toDelete.length || adopted > 0) && typeof api.sync === 'function') {
       // A failed sync here changes nothing worth reporting over the failure being rethrown —
       // that one is already fatal and names the real cause.
       try { await api.sync(); } catch { /* the original throw is the one that matters */ }
@@ -605,5 +676,6 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
     throw e;
   }
   return { imported, converted, skipped, alreadyPresent, untracked: untracked.length,
-           transfers, transfersAlreadySeparate, transfersRelinked, mirrorsCleared, ambiguous };
+           transfers, transfersAlreadySeparate, transfersRelinked, mirrorsCleared, ambiguous,
+           adopted, adoptAmbiguous };
 }

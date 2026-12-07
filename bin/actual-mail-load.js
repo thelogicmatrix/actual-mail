@@ -1,11 +1,13 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as api from '@actual-app/api';
 import { loadRows, sgDay, inScope, fxDatesFor, splitUntracked, NO_INBOUND_ALERT, UNTRACKED } from '../src/load/load.js';
 import { fetchRates, makeRateLookup, DEFAULT_MARKUP } from '../src/load/fx.js';
-import { clientVersion, serverVersion, driftLine, versionOkLine, isSchemaTooNew }
-  from '../src/load/version.js';
+import { ADJUST_PAYEE } from '../src/load/adopt.js';
+import { readMapping, missingCredential, prepareSession, initOptions, downloadOptions,
+  isSchemaTooNew, schemaRefusal } from '../src/session.js';
 
 const USAGE = `actual-mail-load - normalised transaction rows on stdin -> Actual Budget
 
@@ -78,37 +80,19 @@ if (rows.length === 0) {
   process.exit(0);
 }
 
-const mappingPath = process.env.ACTUAL_MAIL_MAPPING;
-if (!mappingPath) { console.error('ACTUAL_MAIL_MAPPING is not set'); process.exit(1); }
-// Named, not a raw ENOENT or SyntaxError from node's internals. Three lines below this the
-// missing-key error is exemplary ("mapping.json is missing 2 key(s):" then each key), so a bare
-// stack trace here is an inconsistency a first-time user meets before anything else.
-let mapping;
-try {
-  mapping = JSON.parse(readFileSync(mappingPath, 'utf8'));
-} catch (e) {
-  console.error(e.code === 'ENOENT'
-    ? `ACTUAL_MAIL_MAPPING points at ${mappingPath}, which does not exist. Copy mapping.example.json and fill in your account ids.`
-    : e.code === 'EACCES'
-      ? `${mappingPath} is not readable by this process (the image runs as uid 1000). chmod 644 it.`
-      : `${mappingPath} is not valid JSON: ${e.message}`);
+// The mapping read and the credential check live in src/session.js, shared with actual-mail-tend,
+// with the reasons for their wording.
+const { mapping, error: mappingError, detail: mappingDetail } = readMapping(process.env.ACTUAL_MAIL_MAPPING);
+if (mappingError) {
+  console.error(mappingError);
+  if (mappingDetail) local(mappingDetail);
   process.exit(1);
 }
 
-// The three credentials api.init() and downloadBudget() need. Unset, they used to reach the Actual
-// client as `undefined` and fail somewhere inside it, which reads as a server or sync problem
-// rather than as a missing setting.
-//
-// A dry run is NOT exempt, and used to be. It downloads the live budget — that is the feature's
-// premise, its already-present count is real precisely because it reads the real accounts — so it
-// needs the same three settings. Exempting it sent the Quickstart's first command, run with a
-// freshly copied .env, into an uncaught `Error: Could not get remote files` from inside the Actual
-// library: the exact failure this check exists to replace, on the one path every newcomer takes.
-for (const key of ['ACTUAL_SERVER_URL', 'ACTUAL_PASSWORD', 'ACTUAL_SYNC_ID']) {
-  if (!process.env[key]) {
-    console.error(`${key} is not set. See the Configuration section of the README.`);
-    process.exit(1);
-  }
+const missingKey = missingCredential(process.env);
+if (missingKey) {
+  console.error(`${missingKey} is not set. See the Configuration section of the README.`);
+  process.exit(1);
 }
 
 const dryRun = process.env.ACTUAL_MAIL_DRY_RUN === '1';
@@ -315,48 +299,34 @@ if (!Number.isFinite(markup) || markup < 0 || markup > 0.1) {
 const rateMap = fxDates.length ? await fetchRates(fxDates) : new Map();
 const rateLookup = makeRateLookup(rateMap, markup);
 
-// Package-relative, not cwd-relative: this is normally run from the repo root, and Actual
-// scandirs the cache before creating it.
-const dataDir = process.env.ACTUAL_DATA_DIR
-  ?? fileURLToPath(new URL('../.actual-cache', import.meta.url));
-mkdirSync(dataDir, { recursive: true });
+// A dry run opens a throwaway copy of the budget, as tend's does. The client syncs a cached budget
+// when it opens it and again at shutdown, so a rehearsal over ACTUAL_DATA_DIR could upload changes
+// an earlier run left pending there: the one run that must write nothing would write. A fresh
+// directory has nothing pending, and its download is the live budget, so the dedupe still reads
+// what the real run would. Removed on every exit, process.exit and an uncaught throw included.
+const tempDir = dryRun ? mkdtempSync(join(tmpdir(), 'actual-mail-load-')) : null;
+if (tempDir) {
+  process.on('exit', () => {
+    try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* best effort at exit */ }
+  });
+}
 
-// A warning, not a refusal: until a newer client migrates the budget, this one still loads
-// fine, and refusing would turn the early warning into the outage it warns about. run.sh reads
-// the `version drift:` line and alerts on it. See src/load/version.js.
-const client = clientVersion();
-const server = await serverVersion(process.env.ACTUAL_SERVER_URL);
-const drift = driftLine(server, client);
-const versionOk = versionOkLine(server, client);
-if (drift) console.error(drift);
-if (versionOk) console.error(versionOk);
+// Data directory and version lines: src/session.js.
+const { dataDir, client, server } = await prepareSession(process.env, { dataDir: tempDir });
 
-await api.init({
-  dataDir,
-  serverURL: process.env.ACTUAL_SERVER_URL,
-  password: process.env.ACTUAL_PASSWORD,          // server login
-});
+await api.init(initOptions(process.env, dataDir));
 
 try {
-  // Two passwords: the budget file is end-to-end encrypted, so downloadBudget needs the
-  // file's own encryption password. Supplying only the server password authenticates fine
-  // and then fails here — a failure that reads like a sync problem, not a missing secret.
   try {
-    await api.downloadBudget(process.env.ACTUAL_SYNC_ID, {
-      password: process.env.ACTUAL_BUDGET_PASSWORD,
-    });
+    await api.downloadBudget(process.env.ACTUAL_SYNC_ID, downloadOptions(process.env));
   } catch (err) {
-    // Uncaught, this was a stack trace whose first line is a path inside node_modules, and that
-    // path is all run.log kept for the whole 2026-12-03 outage. Name the fault and the fix.
     if (isSchemaTooNew(err)) {
-      // `actual-mail:` marks a line this file composed, which run.sh sends as written.
-      console.error(`actual-mail: the budget uses a newer schema than @actual-app/api ${client ?? '(unknown)'}`
-        + `${server ? ` (server ${server})` : ''}. A newer Actual client migrated it. Bump the pin in `
-        + 'package.json to the server version and rebuild the image.');
+      console.error(schemaRefusal(client, server));
       // process.exit skips the outer finally, so shut down here. Nothing was written yet.
       await api.shutdown().catch(() => {});
       process.exit(1);
     }
+    // Any other download error runs through the outer finally, whose shutdown is not suppressed.
     throw err;
   }
 
@@ -369,6 +339,10 @@ try {
     if (!id) throw new Error(`account ${accountId} has no transfer payee — is the id right?`);
     return id;
   };
+  // A balance correction row has no imported_id, so adoption would take it for a hand entry.
+  // Its payee, by id, is one way adoption knows it (src/load/adopt.js).
+  const correctionPayees = new Set(payees.filter((p) => !p.transfer_acct
+    && String(p.name ?? '').trim().toLowerCase() === ADJUST_PAYEE.toLowerCase()).map((p) => p.id));
 
   // The dry run goes through the same loadRows against the same live account, so its
   // already-present count is real; only the write is stubbed.
@@ -404,6 +378,13 @@ try {
     local(`${dryRun ? 'WOULD DELETE' : 'DELETED'} ${txnId} in ${accountId}`
       + '  (stale leg, replaced by a transfer)');
 
+  // An adoption edits a transaction the human typed, so every one is named, on stdout for the same
+  // reason a delete is: an amount and a transaction id are budget data. No WROTE line follows it,
+  // deliberately: the manifest feeds actual-mail-undo, and undoing an adoption by deleting the
+  // row would delete the human's own entry.
+  const onAdopt = ({ txn, hand, accountId }) =>
+    local(`${dryRun ? 'WOULD ADOPT' : 'ADOPTED'} ${txn.date} ${txn.amount} ${accountId} ${hand.id}`);
+
   // Records every transaction this run actually wrote, as `WROTE <date> <imported_id>` on stdout,
   // after Actual accepted it. run.sh saves those lines as this run's manifest, the only safe input
   // to actual-mail-undo: the archive also holds rows earlier runs wrote. An imported_id is a hash,
@@ -417,9 +398,9 @@ try {
 
   const { imported, converted, skipped, alreadyPresent, untracked,
           transfers, transfersAlreadySeparate, transfersRelinked, mirrorsCleared,
-          ambiguous } = await loadRows(
+          ambiguous, adopted, adoptAmbiguous } = await loadRows(
     rows, mapping, dryRun ? sink : recorder, rateLookup,
-    { reconciledThrough, transferPayeeFor, onTransfer, onDelete });
+    { reconciledThrough, transferPayeeFor, onTransfer, onDelete, onAdopt, correctionPayees });
 
   const tail = `${converted ? `, ${converted} FX-estimated` : ''}`
     + `${skipped ? `, ${skipped} skipped as reconciled` : ''}`
@@ -429,11 +410,15 @@ try {
     // `untracked:` key visible as rows going missing instead of as silence.
     + `${untracked ? `, ${untracked} untracked` : ''}`
     + `${alreadyPresent ? `, ${alreadyPresent} already present` : ''}`
+    // A hand entry the bank row was stamped onto rather than written beside. Not in `imported`:
+    // nothing new was written, an existing transaction was claimed.
+    + `${adopted ? `, ${adopted} adopted` : ''}`
     + `${transfers ? `, ${transfers} transfer(s)` : ''}`
     // A relink DELETED a transaction that was already in the budget, which is the only
     // destructive thing this tool does. It gets its own count rather than hiding inside
     // the transfer count, because "2 transfers" and "2 transfers, one of which replaced a
-    // row you had categorised" are different facts.
+    // row already in your budget" are different facts. (A categorised or noted row is never
+    // the one replaced: loadRows refuses that relink and leaves the pair unlinked.)
     + `${transfersRelinked ? `, ${transfersRelinked} transfer(s) relinked` : ''}`
     // Actual makes the counterpart leg unchecked. Counted rather than silent, because a
     // number that stays non-zero forever would mean the clearing pass is not sticking.
@@ -456,7 +441,16 @@ try {
   // `|| transfersRelinked`: a relink DELETED a row, and a deletion left unsynced sits in the
   // local cache that the next run's dedupe reads, so the run after it reports healthy over a
   // budget the server never saw. Same reasoning as the gate inside loadRows' catch.
-  if (!dryRun && (imported > 0 || transfersRelinked > 0)) await api.sync();
+  // `|| adopted`: an adoption is an update, and the same unsynced-cache reasoning applies to it.
+  if (!dryRun && (imported > 0 || transfersRelinked > 0 || adopted > 0)) await api.sync();
+  // A count only: a `notice: ` line is meant for the alert channel, and which rows and which
+  // amounts they carry are budget data. Each one is still on stdout, as its DRY or WROTE line.
+  // "Ambiguously" covers both directions: one row against two hand entries, and two rows
+  // against one.
+  if (adoptAmbiguous) {
+    console.error(`notice: ${adoptAmbiguous} incoming row(s) matched hand entries ambiguously, `
+      + `${dryRun ? 'would be written' : 'written'} as new`);
+  }
   console.error(dryRun
     ? `dry run: ${imported} row(s) would be written${tail}, nothing written`
     : `imported ${imported} row(s)${tail}`);

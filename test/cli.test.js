@@ -150,6 +150,55 @@ test('an unknown --format exits non-zero rather than silently falling back to cs
   assert.match(errs.join(''), /unknown --format "json"/);
 });
 
+// --- --wise-since: a wider window for the Wise source only -------------------------------------
+// The sweep backfills Wise over 60 days, since dedupe makes the overlap free, while the mailbox
+// keeps its own window. Each source is a fake that records the window it was asked for.
+
+async function runWithFakeSources(argv) {
+  const seen = { imap: [], wise: [] };
+  const sources = {
+    fetchMessages: async function* ({ since }) { seen.imap.push(since); },
+    fetchWise: async ({ since }) => { seen.wise.push(since); return []; },
+  };
+  const write = process.stderr.write;
+  const out = process.stdout.write;
+  const token = process.env.WISE_API_TOKEN;
+  process.stderr.write = () => true;
+  process.stdout.write = () => true;
+  process.env.WISE_API_TOKEN = 't';
+  process.exitCode = 0;
+  try {
+    await main(argv, sources);
+  } finally {
+    process.stderr.write = write;
+    process.stdout.write = out;
+    if (token === undefined) delete process.env.WISE_API_TOKEN; else process.env.WISE_API_TOKEN = token;
+  }
+  const code = process.exitCode;
+  process.exitCode = 0;
+  return { seen, code };
+}
+
+test('--wise-since reaches the Wise source, while the mailbox keeps --since', async () => {
+  const { seen, code } = await runWithFakeSources(
+    ['--since', '2026-07-20', '--wise-since', '2026-05-28']);
+  assert.equal(code, 0);
+  assert.deepEqual(seen.wise, ['2026-05-28']);
+  assert.ok(seen.imap.length > 0, 'the mail sources still ran');
+  for (const s of seen.imap) assert.equal(s.toISOString().slice(0, 10), '2026-07-20');
+});
+
+test('without --wise-since the Wise source gets --since, as before', async () => {
+  const { seen } = await runWithFakeSources(['--since', '2026-07-20']);
+  assert.deepEqual(seen.wise, ['2026-07-20']);
+});
+
+test('an unparseable --wise-since is refused before any source is contacted', async () => {
+  const { seen, code } = await runWithFakeSources(['--wise-since', 'last month']);
+  assert.equal(code, 1);
+  assert.deepEqual(seen, { imap: [], wise: [] });
+});
+
 test('an unparseable --since is refused before any source is contacted', async () => {
   const errs = [];
   const write = process.stderr.write;
@@ -164,4 +213,65 @@ test('an unparseable --since is refused before any source is contacted', async (
   process.exitCode = 0;
   assert.equal(code, 1);
   assert.match(errs.join(''), /--since "yesterday" is not a date/);
+});
+
+// --- WISE_BALANCE_CENTS: the SGD balance of the statement this extract ingested ----------------
+// tend compares it with Actual after the load. A balance fetched later could include a debit that
+// settled in between, which would read as a gap and be written off.
+
+async function stderrOf(argv, fetchWise) {
+  const errs = [];
+  const sources = { fetchMessages: async function* () {}, fetchWise };
+  const write = process.stderr.write;
+  const out = process.stdout.write;
+  const token = process.env.WISE_API_TOKEN;
+  process.stderr.write = (s) => { errs.push(String(s)); return true; };
+  process.stdout.write = () => true;
+  process.env.WISE_API_TOKEN = 't';
+  process.exitCode = 0;
+  try {
+    await main(argv, sources);
+  } finally {
+    process.stderr.write = write;
+    process.stdout.write = out;
+    if (token === undefined) delete process.env.WISE_API_TOKEN; else process.env.WISE_API_TOKEN = token;
+  }
+  const code = process.exitCode;
+  process.exitCode = 0;
+  return { err: errs.join(''), code };
+}
+
+test('a Wise source that succeeded prints its SGD balance as WISE_BALANCE_CENTS on stderr', async () => {
+  const { err, code } = await stderrOf(['--since', '2026-07-20'],
+    async ({ onSgdBalance }) => { onSgdBalance(12345); return []; });
+  assert.equal(code, 0);
+  assert.match(err, /^WISE_BALANCE_CENTS 12345$/m);
+});
+
+test('a negative balance keeps its sign', async () => {
+  const { err } = await stderrOf(['--since', '2026-07-20'],
+    async ({ onSgdBalance }) => { onSgdBalance(-7); return []; });
+  assert.match(err, /^WISE_BALANCE_CENTS -7$/m);
+});
+
+test('a Wise source that failed prints no balance, even one it reported before failing', async () => {
+  const { err, code } = await stderrOf(['--since', '2026-07-20'],
+    async ({ onSgdBalance }) => { onSgdBalance(12345); throw new Error('Wise 500 on /x'); });
+  assert.equal(code, 1);
+  assert.match(err, /^SOURCE FAILED wise: /m);
+  assert.ok(!/WISE_BALANCE_CENTS/.test(err), err);
+});
+
+test('a Wise source with no SGD end balance prints no balance line', async () => {
+  const { err, code } = await stderrOf(['--since', '2026-07-20'], async () => []);
+  assert.equal(code, 0);
+  assert.ok(!/WISE_BALANCE_CENTS/.test(err), err);
+});
+
+test('a run that does not ask Wise prints no balance line', async () => {
+  let called = false;
+  const { err } = await stderrOf(['--source', 'trust-sg', '--since', '2026-07-20'],
+    async () => { called = true; return []; });
+  assert.equal(called, false);
+  assert.ok(!/WISE_BALANCE_CENTS/.test(err), err);
 });

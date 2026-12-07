@@ -60,6 +60,12 @@ test('imported_id is the row id, so re-imports dedup', () => {
   assert.equal(toActualTxn(ROW).imported_id, 'deadbeef');
 });
 
+test('toActualTxn keeps the raw payee as imported_payee', () => {
+  const txn = toActualTxn(ROW);
+  assert.equal(txn.payee_name, 'TEST MERCHANT');
+  assert.equal(txn.imported_payee, 'TEST MERCHANT SG');
+});
+
 test('rows import cleared — the alert is the bank confirming it happened', () => {
   assert.equal(toActualTxn(ROW).cleared, true);
 });
@@ -297,6 +303,7 @@ test('a pot transfer is written as a transfer to the pot account', async () => {
   assert.equal(accountId, 'trust-uuid', 'the row still belongs to the main account');
   assert.equal(txn.payee, 'xfer-pot-uuid', 'payee is the pot account transfer payee');
   assert.equal(txn.payee_name, undefined, 'a transfer payee and a payee name are exclusive');
+  assert.equal('imported_payee' in txn, false, 'a transfer carries no imported_payee for rules to act on');
   assert.equal(txn.amount, -10000);
   assert.equal(api.calls[0][2]?.runTransfers, true,
     'without runTransfers the pot side is never created and the money vanishes');
@@ -312,7 +319,8 @@ test('non-pot rows keep their payee name', async () => {
   const api = fakeApi();
   await loadRows([ROW], POT_MAPPING, api, undefined, { transferPayeeFor });
   const [txn] = api.calls.flatMap((c) => c[1]);
-  assert.equal(txn.payee_name, 'TEST MERCHANT SG');
+  assert.equal(txn.payee_name, 'TEST MERCHANT');
+  assert.equal(txn.imported_payee, 'TEST MERCHANT SG');
   assert.equal(txn.payee, undefined);
 });
 
@@ -570,6 +578,7 @@ test('a paired debit and credit write ONE transaction, with a transfer payee', a
   const txn = api.written.get('ACCT_B')[0];
   assert.equal(txn.payee, 'payee-of-ACCT_A');
   assert.equal(txn.payee_name, undefined, 'a transfer must not carry a payee_name');
+  assert.equal('imported_payee' in txn, false, 'a transfer carries no imported_payee for rules to act on');
   assert.equal(txn.amount, -70000);
   // Both row ids, so the suppressed leg can never re-import as a standalone duplicate.
   assert.equal(txn.imported_id, 'xout+xin');
@@ -629,6 +638,7 @@ test('a payee naming a mapped account books a transfer with no partner row', asy
   assert.equal(r.imported, 1);
   const txn = api.written.get('ACCT_A')[0];
   assert.equal(txn.payee, 'payee-of-ACCT_B');
+  assert.equal('imported_payee' in txn, false, 'a transfer carries no imported_payee for rules to act on');
   assert.equal(txn.imported_id, 'xsolo', 'no partner, so no joined id');
 });
 
@@ -1238,6 +1248,71 @@ test('a pair already linked by hand is not reported as left unlinked, every run,
   assert.equal(r.transfersRelinked, 0);
   assert.equal(r.transfersAlreadySeparate, 0, 'it is linked, so nothing is left unlinked');
   assert.equal(r.imported, 0, 'and neither leg is written');
+});
+
+test('a leg dated on or before the reconciliation floor is never deleted', async () => {
+  // The dedupe read reaches a week behind the earliest row, so a leg sitting in settled history
+  // can be found and offered up for deletion. The floor says that history is settled whatever
+  // the row's reconciled flag says, exactly as it does for an import.
+  const api = deletingSink(new Map([['ACCT_A', [
+    { id: 'existing-1', imported_id: 'xin', amount: 70000, date: '2026-08-25' },
+  ]]]));
+  const r = await loadRows(PAIR_ROWS(), XFER_MAPPING, api, () => null,
+    { ...XOPTS, reconciledThrough: '2026-08-25' });
+  assert.deepEqual(api.deleted, []);
+  assert.equal(r.transfersRelinked, 0);
+  assert.equal(r.transfersAlreadySeparate, 1, 'left unlinked, and says so');
+});
+
+test('a categorised leg is never deleted — a person filed it', async () => {
+  const api = deletingSink(new Map([['ACCT_A', [
+    { id: 'existing-1', imported_id: 'xin', amount: 70000, date: '2026-08-27', category: 'cat-1' },
+  ]]]));
+  const r = await loadRows(PAIR_ROWS(), XFER_MAPPING, api, () => null, XOPTS);
+  assert.deepEqual(api.deleted, []);
+  assert.equal(r.transfersRelinked, 0);
+  assert.equal(r.transfersAlreadySeparate, 1);
+});
+
+test('a leg carrying notes is never deleted, and empty notes do not count', async () => {
+  const noted = deletingSink(new Map([['ACCT_A', [
+    { id: 'existing-1', imported_id: 'xin', amount: 70000, date: '2026-08-27', notes: 'rent share' },
+  ]]]));
+  const r = await loadRows(PAIR_ROWS(), XFER_MAPPING, noted, () => null, XOPTS);
+  assert.deepEqual(noted.deleted, []);
+  assert.equal(r.transfersAlreadySeparate, 1);
+
+  const blank = deletingSink(new Map([['ACCT_A', [
+    { id: 'existing-1', imported_id: 'xin', amount: 70000, date: '2026-08-27', notes: '  ' },
+  ]]]));
+  const r2 = await loadRows(PAIR_ROWS(), XFER_MAPPING, blank, () => null, XOPTS);
+  assert.deepEqual(blank.deleted, ['existing-1']);
+  assert.equal(r2.transfersRelinked, 1);
+});
+
+test('a hand entry adopted in one run survives the next run that sees both legs', async () => {
+  // Run 1: only the credit leg has arrived, and the person typed it in already, categorised.
+  // Adoption stamps the leg's id onto their entry. Run 2: the debit leg arrives, the pair forms,
+  // and the relink finds the adopted entry as its stale leg. Deleting it would throw away the
+  // person's own transaction to replace it with ours.
+  const handEntry = { id: 'hand-1', imported_id: null, amount: 70000, date: '2026-08-26',
+    category: 'cat-1', notes: null };
+  const api = clearingSink(new Map([['ACCT_A', [handEntry]]]));
+  const [out, into] = PAIR_ROWS();
+
+  const r1 = await loadRows([into], XFER_MAPPING, api, () => null, XOPTS);
+  assert.equal(r1.adopted, 1, 'run 1 adopts the hand entry');
+  assert.equal(r1.imported, 0);
+  const adoptedEntry = api.written.get('ACCT_A').find((t) => t.id === 'hand-1');
+  assert.equal(adoptedEntry.imported_id, 'xin');
+
+  const updatesBefore = api.updated.length;
+  const r2 = await loadRows([out, into], XFER_MAPPING, api, () => null, XOPTS);
+  assert.deepEqual(api.deleted, [], 'nothing is deleted');
+  assert.equal(r2.transfersRelinked, 0);
+  assert.equal(r2.transfersAlreadySeparate, 1, 'the pair is left unlinked instead');
+  assert.equal(api.updated.length, updatesBefore, 'and the entry is not touched again');
+  assert.deepEqual(api.written.get('ACCT_A').find((t) => t.id === 'hand-1'), adoptedEntry);
 });
 
 // --- the mirrored leg Actual creates is not cleared ---------------------------------------

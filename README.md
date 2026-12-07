@@ -152,6 +152,16 @@ write is stubbed. Those lines carry an amount and a payee, and go to stdout rath
 deliberately: under `scripts/run.sh` the loader's stderr is what the alert's reason line is
 derived from, and it is the first thing a future change might send outward wholesale.
 
+A dry run downloads the budget into a fresh temporary directory, removed when it exits, rather
+than opening `ACTUAL_DATA_DIR`. The Actual client syncs a cached budget when it opens it and again
+when it shuts down, so a rehearsal over the real cache could upload changes an earlier run left
+pending there. `actual-mail-tend` does the same in its own dry run.
+
+Tend's preview reads the live budget, which does not hold the rows the loader's dry run only
+proposed. So a rehearsed sweep can show a row as a `DRY` import and also report the Wise balance
+as differing by the same money. The real run imports first and checks the balance after, so it
+does not do both.
+
 **7. For a real import**, drop `ACTUAL_MAIL_DRY_RUN` and set
 `ACTUAL_MAIL_RECONCILED_THROUGH` to the last date you reconciled. The loader refuses to run
 without it, on purpose. See the configuration section below.
@@ -223,6 +233,22 @@ and it is the one setting a non-Singapore user has to get right. Rates are ECB r
 from [frankfurter.dev](https://frankfurter.dev), free and keyless. If the rate service is
 unreachable, a run containing a foreign row fails rather than importing a guess.
 
+### Tend, read by `actual-mail-tend`
+
+It also reads everything `actual-mail-load` reads. Both are optional. See
+[After the import](#after-the-import) for what each one turns on.
+
+Under `scripts/run.sh` these go in **`tend.env`** beside `.env` (see `tend.env.example`), never in
+`config.env`. `run.sh` sources `config.env`, so a payee name like `Some Payer Ltd` there runs
+`Payer` as a command. `tend.env` is never sourced: `run.sh` passes it to the loader and tend
+containers with `docker run --env-file`, which takes values literally, so write a name with spaces
+as it is and do not quote it.
+
+| Variable | Example | What it is |
+|---|---|---|
+| `ACTUAL_MAIL_CLAIM_PAYER` | `Example Employer` | The payee whose credits are expense-claim payouts, such as your employer's expense payouts. Matched case-blind against the payee as written and as cleaned. Unset, claims are never split. A credit from this payee is never filed as a refund either way. |
+| `ACTUAL_MAIL_CLAIMS_CATEGORY` | `Claims` | A category **name**, not an id, matched case-blind to exactly one category. It takes the gap line when a claim's claimed figure differs from what was spent, and the line for a claimed spend that has no category of its own. Unset, or naming no single category, a payout that needs it is left for you with a notice. |
+
 ### Scheduled runner, read by `scripts/run.sh` and `scripts/watchdog.sh`
 
 | Variable | Default | What it is |
@@ -231,6 +257,7 @@ unreachable, a run containing a foreign row fails rather than importing a guess.
 | `ACTUAL_MAIL_NETWORK` | `bridge` | Docker network to join, so the Actual server is reachable as a sibling container. |
 | `ACTUAL_MAIL_SWEEP` | `1` | `1` is the daily sweep, `0` the hourly top-up. The caller decides: a value passed by the cron entry wins over one in `config.env`, which is only consulted when the caller passes neither. Same for `ACTUAL_MAIL_WINDOW_DAYS`. |
 | `ACTUAL_MAIL_WINDOW_DAYS` | `7` sweep, `1` top-up | How far back to fetch. |
+| `ACTUAL_MAIL_WISE_WINDOW_DAYS` | `60` | How far back the sweep fetches Wise, which it does on its own wider window. A Wise row the feed once dropped is imported on the next sweep, and dedupe makes the overlap free. Mail keeps the run's window. The hourly top-up does not use it. |
 | `ACTUAL_MAIL_STALE_MIN` | `90` | How long the watchdog tolerates no **completed** run before calling the feed dead. It reads `runs/.last-complete`, which only a finished run writes — a run that bailed out early still appends to `run.log`, so log freshness is not evidence the feed ran. The default assumes hourly top-ups; a sweep-only deployment wants about `1500`. |
 | `ALERT_WEBHOOK_URL` | | Failure alerts. Anything accepting a json post with a `content` field, which covers Discord and Slack-compatible webhooks. Empty disables it, and a clean run posts nothing either way. The message carries the **reason line only** — the class of fault, composed by `run.sh` — and never the raw stderr behind it, so diagnosis past that point means reading `runs/run.log` on the host. A webhook provider retains what it is sent indefinitely, and stderr is whatever this tool and every library under it happened to print. |
 | `HEARTBEAT_URL` | | Push-style heartbeat, pinged on success. `status=up\|down` and `msg` are appended as query parameters, which is **Uptime Kuma's** convention. Unset means no heartbeat and never a failed run. |
@@ -241,7 +268,9 @@ One more exists and is not part of running the tool: `FX_OBS` is read only by
 past statements.
 
 `config.env` (see `config.env.example`) holds the runner's settings, kept separate from `.env`
-so bumping one date does not mean touching a secrets-managed file.
+so bumping one date does not mean touching a secrets-managed file. The optional `tend.env` (see
+`tend.env.example`) holds tend's two settings, which are names and can contain spaces, so it is
+handed to the containers and never sourced.
 
 ### `mapping.json`
 
@@ -399,16 +428,25 @@ transaction and then silently declines to create the counterpart, which on 2026-
 real 2.53 from a live budget and reported success. Creating a transfer is the path the loader
 already uses for same-run pairs, and it works.
 
-**A relink deletes a transaction you may have edited.** The row's category, notes and any manual
-changes go with it. Every deletion is named on stdout, and the count is separate from `transfers`
-in the run line, because "2 transfers" and "2 transfers, one of which replaced a row you had
-categorised" are different facts.
+**A relink deletes a transaction already in your budget.** It never deletes one that any of the
+nine refusals below covers. Among them: it is reconciled, it is dated on or before
+`ACTUAL_MAIL_RECONCILED_THROUGH`, it carries a category or notes, it is a split parent, or it
+satisfies a schedule. A change outside that list does not protect a row. In particular, a hand
+entry the loader adopted whose only change from the bank's row is a payee you typed, with no
+category and no notes, can be the row a relink replaces, and the payee name you typed goes with it. Every deletion is named on stdout, and the count is separate from `transfers`
+in the run line, because "2 transfers" and "2 transfers, one of which replaced a row already in
+your budget" are different facts.
 
-**Seven cases are refused** and fall back to reporting `left unlinked`. Every one costs a link and
+**Nine cases are refused** and fall back to reporting `left unlinked`. Every one costs a link and
 nothing else, which is the trade: a missing link is an annoyance, a wrong delete is money or work
 you cannot get back.
 
 - the existing row is **reconciled** — you have balanced that period, and deleting would unbalance it
+- it is dated **on or before `ACTUAL_MAIL_RECONCILED_THROUGH`** — settled history, whatever its
+  reconciled flag says
+- it has a **category or notes** — someone filed it, and that work would go with the row. This is
+  also what keeps a hand entry the loader adopted safe when the other leg arrives later, as long as
+  it has a category or notes: a payee edit alone is not checked, and is lost if the row is replaced
 - it is **already part of a transfer** — it is not stale
 - it is a **split parent** — deleting it deletes every category you typed into the split
 - its `imported_id` is the **joined** form — it stands for two source rows, so replacing it with a
@@ -450,6 +488,84 @@ reconciled, **yesterday at the newest**. The loader refuses a floor of today or 
 skipped on `<=`, so a floor of today discards the rest of today permanently, and tomorrow's
 sweep skips them again because the floor has not moved.
 
+## After the import
+
+The loader does two things to a row beyond writing it, and a third command, `actual-mail-tend`,
+files what is already in the budget.
+
+**Payees are cleaned.** A card descriptor arrives padded with a country code, a phone or reference
+number, a city or a processor prefix. The loader strips those, so Actual gets one payee per
+merchant instead of one per descriptor variant. The bank's raw text is kept as `imported_payee`,
+so a payee rule that matches on it still sees all of it. A descriptor no rule fits passes through
+unchanged.
+
+**Hand entries are adopted.** A transaction you typed in before the alert arrived has no import
+id, so the dedupe cannot see it, and the alert's row used to be written beside it as a second copy.
+Now an incoming row that matches exactly one hand entry on the same account, with the same amount
+and sign and dated within 7 days, adopts it instead. The hand entry gets the row's import id and
+the bank's date and is marked cleared. Your payee, category and notes stay as you typed them, and
+nothing is deleted. A hand entry that is reconciled, on or before the floor, a transfer or a split
+is never adopted, and neither is a balance correction row (payee `Balance adjustment`, or notes
+starting `Wise balance correction`). An incoming row that is one leg of a transfer pair never adopts
+anything, even when the pair could not be linked and the row is written as an ordinary transaction. When one row could be two hand entries, or two rows could be one, nothing is
+guessed: the row imports as new and the run raises a notice. The run line counts `N adopted`.
+
+**`actual-mail-tend [--balance]`** reads the last 60 days of every mapped account and runs the
+passes below. Nothing reconciled or dated on or before `ACTUAL_MAIL_RECONCILED_THROUGH` is
+changed, and nothing is deleted. With `ACTUAL_MAIL_DRY_RUN=1` it prints each change as a `WOULD`
+line and writes nothing. Every change is named on stdout, and its last stderr line counts them as
+`tend: R refund(s), C claim(s) split, N notice(s), wise <state>`. It exits 0 unless Actual itself
+fails.
+
+**Claim payouts are split into the claims they repay.** Mark a spend you will claim back by putting
+`CLM<number>` in its notes, with the claim's number from your expense system. Add
+`claimed <amount>` when you claimed a different figure from what you spent, as in
+`CLM1234 claimed 45.00`. A payout from `ACTUAL_MAIL_CLAIM_PAYER` is split only when exactly one
+set of open claims dated on or before it sums to it to the cent. Each claim's line goes under that
+spend's category, so the claim nets out, and any difference between claimed and spent gets its own
+line under `ACTUAL_MAIL_CLAIMS_CATEGORY`. Each repaid claim then gets `paid <date>` appended to its
+notes, which closes it. Any other payout is left for you with a notice: two sets fit, none fits,
+the payout is larger than every open claim together, or a `claimed` figure cannot be read (the
+word `claimed` with no amount after it counts as unreadable). A credit from the payer with no open
+claims is ordinary pay and is left without a notice. A payout larger than its claims is never split
+automatically, because the same payer often pays your salary too, and a split would file most of a
+salary as claims.
+
+A payout you split by hand counts too. Any line of a split credit from the claim payer whose notes
+name `CLM<number>`, in whatever words (`CLM1234 Boat`, `Travel allowance CLM1234`), marks that
+claim repaid: it is no longer offered to another payout, and if its spend lacks the `paid` note,
+tend adds it with that line's date (`CLAIM MARKED`).
+
+**Do not create an Actual rule that categorises the claim payer's credits.** Tend only splits an
+uncategorised payout, so a rule that files it on import hides every payout from the claims pass.
+
+**Refunds are filed under the purchase they offset.** A refund arrives as an uncategorised credit
+and sits as income while its purchase still counts as spending. Tend gives it the category of the
+latest earlier purchase on the same account from the same cleaned payee, at least the refund's
+size and within 60 days, and adds `Refund offset` to its notes. Purchases are compared by date
+only. If the purchases on that date carry different categories, the refund is left for you. If
+one is still uncategorised, a later run files the refund once you have categorised it. A credit
+from the claim payer is never treated as a refund.
+
+**The Wise balance is checked on the sweep.** With `--balance`, tend compares the balance of the
+Actual account mapped to `wise-sgd` with the SGD balance of the Wise statement the sweep's extract
+read, so both sides describe the same entries. The extract prints that figure as
+`WISE_BALANCE_CENTS <n>` on stderr, only when its Wise source succeeded, and `run.sh` passes it to
+tend as `ACTUAL_MAIL_WISE_BALANCE_CENTS`. Tend never fetches a balance of its own, since a debit
+settling between the extract and a later fetch would look like a gap.
+
+**The check alerts and never writes.** Any gap, a cent or many dollars, gives `wise off` and the
+notice `Wise balance differs from Actual, the likely rows are listed on the host`. The notice
+carries no amounts. The figures go to stdout as `WISE OFF`, followed by every entry of the last 60
+days on that account with no import id, as `UNIMPORTED` lines, since a hand entry is the likeliest
+cause. An automatic correction for gaps up to S$1.00 was built and withdrawn before release: a
+budget rule can turn the inserted row into a split that a read-back cannot see, which would leave
+a wrong adjustment standing. It is an open item in `docs/BACKLOG.md`. With no figure the line says
+`wise unknown`, tend prints a notice that the balance could not be checked, and the run does not
+fail. Under `run.sh` that notice is alerted only when the Wise source itself worked. When the source
+failed, its own `SOURCE FAILED wise` alert, held by the same three-in-six gate as any outage, says
+it, and `run.sh` drops the notice so it neither posts past the gate nor adds a second reason.
+
 ## The unparsed invariant
 
 *Unparsed* means a message this tool fetched and could not turn into a row. Every fetched
@@ -464,6 +580,12 @@ message must do exactly one of three things:
 
 There is no fourth outcome and no silent skip. Rows are written to stdout *before* the exit
 code is set, so one unrecognised email never discards the batch that parsed correctly.
+
+One message is deferred rather than judged. A mailbox can serve a new message before its
+Message-ID header is in place, and the row id cannot be made without one. That message is skipped
+for the run and named as `UNREADY uid=<uid>` on stderr, without changing the exit code, and the
+next run fetches it again. `scripts/run.sh` records each one in `runs/unparsed.log` and alerts when
+the same message is still unready after 3 runs.
 
 The rule extends to whole sources. Each parser and the Wise API are caught independently, so a
 source that cannot be reached is reported as `SOURCE FAILED <id>: <reason>` and the other
@@ -507,7 +629,8 @@ that matters is `1` versus `2` — a `1` means someone was told, a `2` means nob
 
 `scripts/run.sh` is the driver. It runs the extract half, archives the rows under `runs/`,
 pipes them into the load half, and posts to a webhook **only on failure**. Copy `run.sh` and
-`watchdog.sh` to a deployment directory alongside `.env`, `config.env` and `mapping.json`, then add
+`watchdog.sh` to a deployment directory alongside `.env`, `config.env` and `mapping.json` (and
+`tend.env` if you set tend's options), then add
 the three cron entries from [the RUNBOOK](docs/RUNBOOK.md#the-cron-entries) — the actual crontab
 lines are there rather than here. Plain `docker run`, not compose, so it
 works on hosts that have no compose plugin.
@@ -577,7 +700,25 @@ in `package.json` to the server's version and rebuild the image.
 The image runs as the `node` user (uid 1000), not root. Run as root, `run.sh` hands `cache/` to
 uid 1000 itself. Run as anyone else, `chown -R 1000:1000 cache` once before the first run.
 
-The sweep deletes `runs/*.jsonl` archives older than 400 days. The logs are kept.
+`run.sh` runs `actual-mail-tend` after a load that imported or adopted something, and on every
+sweep with `--balance`, including a sweep that extracted nothing and a dry run. Its count line goes
+into `run.log` as `tend=[…]`, or `tend=[1]` when it failed. A tend failure alerts on its own `tend`
+channel and leaves the run's exit code and heartbeat alone, because the import already stood.
+Every `notice:` line from the loader and from tend goes out together as one `notice` alert. A
+notice is information rather than failure, so the heartbeat stays up, and the same set of notices
+is not repeated until the next sweep. The sweep also fetches Wise on its own wider window,
+`ACTUAL_MAIL_WISE_WINDOW_DAYS`, so a Wise row the feed once dropped comes in on the next sweep.
+The sweep hands tend the extract's `WISE_BALANCE_CENTS` figure and takes that line out of the
+extract's stderr on every run, so a balance never reaches an alert.
+
+Each load that wrote anything leaves a manifest in `runs/written/<run>.ids`, one
+`<date> <imported_id>` line per transaction Actual accepted. `actual-mail-undo < runs/written/<run>.ids`
+finds those transactions and lists each as `OPEN` (safe to delete by hand) or `CHECK` (reconciled,
+settled, a split, or a transfer whose other leg needs a look). It never deletes. An import id
+cannot prove which run made a transaction, so the list is for you to act on in Actual.
+
+The sweep deletes `runs/*.jsonl` archives and `runs/written/*.ids` manifests older than 400 days.
+The logs are kept.
 
 ## Your data
 
@@ -618,8 +759,8 @@ substitute for reading your own diff. It catches shapes, not everything.
 
    The legs no longer have to land in the **same** run. When one is already in your budget the
    pair is relinked, which means **the loader deletes that row** and writes the transfer fresh.
-   That is the one place this tool removes something you may have edited. It refuses in seven
-   cases, listed under "When one leg arrived in an earlier run" above.
+   That is the one place this tool removes something you may have edited. It refuses in the
+   cases listed under "When one leg arrived in an earlier run" above.
 
    The `transfer(s) left unlinked` count is narrower than it sounds: it counts only pairs the
    loader **found** and then refused because one leg was already imported. A run that sees one

@@ -1,4 +1,4 @@
-import { makeRow } from '../row.js';
+import { makeRow, toMinorUnits } from '../row.js';
 import { retry, ATTEMPTS } from '../retry.js';
 
 const BASE = 'https://api.transferwise.com';
@@ -74,7 +74,7 @@ async function get(token, path) {
   return res.json();
 }
 
-export async function fetchWise({ token, since, until }) {
+async function profileAndBalances(token) {
   if (!token) throw new Error('WISE_API_TOKEN is not set');
 
   const profiles = await get(token, '/v1/profiles');
@@ -82,19 +82,42 @@ export async function fetchWise({ token, since, until }) {
   if (!profile) throw new Error('Wise returned no profiles');
 
   const balances = await get(token, `/v4/profiles/${profile.id}/balances?types=STANDARD`);
+  return { profile, balances };
+}
 
-  const intervalStart = new Date(since).toISOString();
-  const intervalEnd = new Date(until ?? Date.now()).toISOString();
+const statement = (token, profile, balance, since, until) => get(token,
+  `/v1/profiles/${profile.id}/balance-statements/${balance.id}/statement.json`
+  + `?currency=${balance.currency}&intervalStart=${new Date(since).toISOString()}`
+  + `&intervalEnd=${new Date(until).toISOString()}&type=COMPACT`);
+
+// onSgdBalance(cents), when given, receives the SGD statement's endOfStatementBalance for the window
+// these rows came from, once every currency's statement has been read. tend compares Actual with
+// that figure after the load, so the two describe the same set of entries: a balance fetched later
+// could include a debit that settled in between, which would read as a gap and be written off. It
+// is the statement's figure rather than the balance endpoint's because the statement counts
+// completed entries only, the set actual-mail imports, so a pending card hold cannot read as a gap.
+// (Checked live on 2026-12-07, the two were equal.) A statement with no usable figure gives none.
+export async function fetchWise({ token, since, until, onSgdBalance }) {
+  const { profile, balances } = await profileAndBalances(token);
+  // One end for every currency, taken once, so no entry falls inside one balance's window and
+  // outside another's.
+  const end = until ?? Date.now();
 
   const rows = [];
+  let sgdCents = null;
   // Every balance, not just the first: the account holds AUD, SGD and USD, and fetching
   // one would silently drop two currencies' transactions.
   for (const balance of balances) {
-    const statement = await get(token,
-      `/v1/profiles/${profile.id}/balance-statements/${balance.id}/statement.json`
-      + `?currency=${balance.currency}&intervalStart=${intervalStart}`
-      + `&intervalEnd=${intervalEnd}&type=COMPACT`);
-    rows.push(...wiseRows(statement, `wise-${balance.currency.toLowerCase()}`));
+    const s = await statement(token, profile, balance, since, end);
+    rows.push(...wiseRows(s, `wise-${balance.currency.toLowerCase()}`));
+    const value = s?.endOfStatementBalance?.value;
+    if (balance.currency === 'SGD' && typeof value === 'number' && Number.isFinite(value)) {
+      // Through a two-place string, as wiseRows does, so 0.29 is 29 cents and not 28.999...
+      sgdCents = toMinorUnits(value.toFixed(2));
+    }
   }
+  // Only once the whole source has succeeded: a figure from a run whose rows were not all read is
+  // not the balance of what was imported.
+  if (sgdCents !== null) onSgdBalance?.(sgdCents);
   return rows;
 }

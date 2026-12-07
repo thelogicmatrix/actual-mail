@@ -37,6 +37,44 @@ cat >"$T/bin/docker" <<'STUB'
 # ACTUAL_MAIL_IMAGE-from-config.env bug was invisible without this: the run succeeded, it just
 # succeeded against the wrong tag, which on a real host is `Unable to find image` at 05:30.
 [ -n "${DOCKERARGS:-}" ] && printf '%s\n' "$*" >>"$DOCKERARGS"
+# The tend leg carries --entrypoint too, so it is told apart by its bin and checked first. Shaped
+# like bin/actual-mail-tend.js: values on stdout, `notice: ` lines and then the count line on
+# stderr, and on an Actual failure the composed `actual-mail: tend could not <step>` line and exit 1.
+# FAKE_TEND_RC is that failure; FAKE_TEND_NOTICE is one claim-pass notice's text,
+# FAKE_TEND_WISE_NOTICE one balance-pass notice's (sweep only, as the real one), and
+# FAKE_TEND_MANY=<n> prints n distinct notices. A dry run (ACTUAL_MAIL_DRY_RUN=1 forwarded by
+# docker_run) prints the WOULD form of its stdout line, as the real tend does. --balance with no
+# ACTUAL_MAIL_WISE_BALANCE_CENTS passed is the real tend's `wise unknown` with its notice.
+# TENDENV records the ACTUAL_MAIL_CLAIM_PAYER line of each --env-file the loader and tend legs got,
+# as docker would read it: literally, so a two-word value arrives whole.
+if [ -n "${TENDENV:-}" ] && printf '%s\n' "$@" | grep -qE 'actual-mail-(load|tend)\.js'; then
+  prev=""; for a in "$@"; do
+    [ "$prev" = "--env-file" ] && grep -h '^ACTUAL_MAIL_CLAIM_PAYER=' "$a" >>"$TENDENV"
+    prev="$a"
+  done
+fi
+for a in "$@"; do case "$a" in *actual-mail-tend.js)
+  wise=skipped; dry=""; figure=""
+  for b in "$@"; do case "$b" in --balance) wise=ok ;; ACTUAL_MAIL_DRY_RUN=1) dry=1 ;;
+    ACTUAL_MAIL_WISE_BALANCE_CENTS=*) figure=1 ;; esac; done
+  if [ -n "$dry" ]; then printf 'WOULD FILE 2026-12-07 -1.00 acct-one purchase-one\n'
+  else printf 'REFUND 2026-12-07 -1.00 acct-one purchase-one\n'; fi
+  n=0
+  if [ "$wise" = "ok" ] && [ -z "$figure" ]; then
+    printf 'notice: Wise balance could not be checked\n' >&2; n=$((n + 1)); wise=unknown
+  fi
+  [ -n "${FAKE_TEND_NOTICE:-}" ] && { printf 'notice: %s\n' "$FAKE_TEND_NOTICE" >&2; n=$((n + 1)); }
+  if [ -n "${FAKE_TEND_WISE_NOTICE:-}" ] && [ "$wise" = "ok" ]; then
+    printf 'notice: %s\n' "$FAKE_TEND_WISE_NOTICE" >&2; n=$((n + 1)); wise=off
+  fi
+  for i in $(seq 1 "${FAKE_TEND_MANY:-0}"); do printf 'notice: claim payout %s left for you\n' "$i" >&2; n=$((n + 1)); done
+  if [ "${FAKE_TEND_RC:-0}" != "0" ]; then
+    printf 'actual-mail: tend could not read the transactions, the detail is on stdout\n' >&2
+    exit "$FAKE_TEND_RC"
+  fi
+  printf 'tend: 1 refund(s), 0 claim(s) split, %s notice(s), wise %s\n' "$n" "$wise" >&2
+  exit 0 ;;
+esac; done
 # The loader leg is the one carrying --entrypoint.
 for a in "$@"; do [ "$a" = "--entrypoint" ] && {
   # FAKE_DRY is ACTUAL_MAIL_DRY_RUN=1 left behind in config.env: the loader does the whole run,
@@ -61,12 +99,16 @@ for a in "$@"; do [ "$a" = "--entrypoint" ] && {
   else
     printf 'version ok: 26.12.0\n' >&2
   fi
+  # FAKE_LOAD_NOTICE is the loader's own `notice: ` line, printed before its count line as the
+  # real one does, dry run or not. FAKE_ADOPTED is hand entries the bank rows were stamped onto.
+  [ -n "${FAKE_LOAD_NOTICE:-}" ] && printf 'notice: %s\n' "$FAKE_LOAD_NOTICE" >&2
   if [ -n "${FAKE_DRY:-}" ]; then
     printf 'dry run: %s row(s) would be written, nothing written\n' "${FAKE_IMPORTED:-2}" >&2
   else
     # What the real loader prints to stdout for each transaction Actual accepted.
     [ "${FAKE_IMPORTED:-2}" -gt 0 ] && printf 'WROTE 2026-12-07 id-one\nWROTE 2026-12-07 id-two+id-three\n'
-    printf 'imported %s row(s), 0 already present\n' "${FAKE_IMPORTED:-2}" >&2
+    printf 'imported %s row(s), 0 already present%s\n' "${FAKE_IMPORTED:-2}" \
+      "${FAKE_ADOPTED:+, $FAKE_ADOPTED adopted}" >&2
   fi
   exit "${FAKE_LOAD_RC:-0}"; }
 done
@@ -77,6 +119,15 @@ done
 #   - a stable fault description, which is what dedup should actually key on;
 #   - MULTI-LINE, because a single-line stub let a JSON payload bug ship green.
 printf '%s row(s), 0 ignored\n' "${FAKE_ROWS:-9}" >&2
+# The SGD end balance of the Wise statement read, printed only when the Wise source succeeded, as
+# cli.js does. FAKE_WISE_BALANCE varies it; FAKE_SOURCE_FAILED=wise drops it, and so does
+# FAKE_NO_WISE_BALANCE=1 (Wise succeeded, but its statement had no end balance).
+[ "${FAKE_SOURCE_FAILED:-}" = "wise" ] || [ -n "${FAKE_NO_WISE_BALANCE:-}" ] \
+  || printf 'WISE_BALANCE_CENTS %s\n' "${FAKE_WISE_BALANCE:-5050}" >&2
+# FAKE_UNREADY=<uid> is a message Gmail served before its Message-ID was in place: cli.js skips it,
+# names it by uid, and does NOT change the exit code.
+# Space-separated for more than one.
+for u in ${FAKE_UNREADY:-}; do printf 'UNREADY uid=%s no Message-ID yet\n' "$u" >&2; done
 # FAKE_UNPARSED=0 drops both of the next two lines. A source outage on its own is the shape the
 # real 2026-08-05 10:15 failure had — a count line, SOURCE FAILED, and no parser complaint
 # anywhere — and without this knob every stub failure also looked like a bank redesign, which is
@@ -162,6 +213,16 @@ run ACTUAL_MAIL_SWEEP=0
 run ACTUAL_MAIL_SWEEP=0 FAKE_EXTRACT_RC=4
 check "a clean run forgets, so a recurrence alerts again" "4" "$(wc -l <"$ALERTS")"
 
+# Same channel, same label, different fault text: only the signature tells these apart. On the
+# host, `tail -c 1200` in a pipe failed and emptied it, so every fingerprint was the label alone and
+# the second fault was deduped. The check above varies the exit code, which is in the label too.
+: >"$ALERTS"
+rm -f "$T/home"/.last-alert-* "$T/home"/.fail-window-*
+run ACTUAL_MAIL_SWEEP=0 FAKE_EXTRACT_RC=1
+run ACTUAL_MAIL_SWEEP=0 FAKE_EXTRACT_RC=1 FAKE_SOURCE_FAILED=wise
+check "a different fault under the same label is news within the hour" "2" "$(wc -l <"$ALERTS")"
+rm -f "$T/home"/.last-alert-* "$T/home"/.fail-window-*
+
 # --- the unparsed message survives the run that found it ---------------------------------
 # One sighting on 2026-07-29 evaporated because run.log kept the exit code and the message-id
 # went to a stderr cron discarded. These assert the RECORD, not the alert: the alert was never
@@ -191,6 +252,48 @@ rm -f "$T/home/runs/unparsed.log"
 run ACTUAL_MAIL_SWEEP=0
 check "a clean run leaves no unparsed record" "no" \
       "$([ -f "$T/home/runs/unparsed.log" ] && echo yes || echo no)"
+
+# --- a message without a Message-ID yet skips one run, not the whole source --------------
+# 2026-12-07: Gmail served a message 40 seconds after delivery with no Message-ID, and the whole
+# Trust source failed that run. Now the message waits a run; only one that never settles alerts.
+: >"$ALERTS"
+rm -f "$T/home"/.last-alert-* "$T/home"/.fail-window-* "$T/home"/.unready-* "$T/home/runs/unparsed.log"
+run ACTUAL_MAIL_SWEEP=0 FAKE_UNREADY=4242
+check "a message with no Message-ID yet is not an extract failure" "1" \
+      "$(tail -1 "$T/home/runs/run.log" | grep -c 'extract=0')"
+check "and says nothing on its first run" "0" "$(wc -l <"$ALERTS")"
+check "but is kept in the unparsed record by uid" "1" \
+      "$(grep -c 'UNREADY uid=4242' "$T/home/runs/unparsed.log")"
+check "and a clean exit still records no UNPARSED line" "0" \
+      "$(grep -c 'UNPARSED' "$T/home/runs/unparsed.log")"
+run ACTUAL_MAIL_SWEEP=0 FAKE_UNREADY=4242
+check "two runs in a row still say nothing" "0" "$(wc -l <"$ALERTS")"
+run ACTUAL_MAIL_SWEEP=0 FAKE_UNREADY=4242
+check "three runs in a row alert once" "1" "$(wc -l <"$ALERTS")"
+check "with the line run.sh composed" "1" \
+      "$(tail -1 "$PAYLOADS" | grep -c 'a mail message has had no Message-ID for 3 runs')"
+check "and the uid stays on the host" "0" "$(tail -1 "$PAYLOADS" | grep -c '4242')"
+run ACTUAL_MAIL_SWEEP=0 FAKE_UNREADY=4242
+check "a message still stuck is not re-sent every hour" "1" "$(wc -l <"$ALERTS")"
+run ACTUAL_MAIL_SWEEP=0
+check "a run without it clears the counter" "no" \
+      "$([ -e "$T/home/.unready-4242" ] && echo yes || echo no)"
+run ACTUAL_MAIL_SWEEP=0 FAKE_UNREADY=4242
+check "so a later sighting starts again from one" "1" "$(cat "$T/home/.unready-4242")"
+
+# Two stuck messages with overlapping streaks are two things to report. Every unready alert used to
+# share one fingerprint, so the second message's alert, due the run after the first's, was deduped
+# into silence (review, 2026-12-07).
+: >"$ALERTS"
+rm -f "$T/home"/.last-alert-* "$T/home"/.unready-*
+run ACTUAL_MAIL_SWEEP=0 FAKE_UNREADY=5151
+run ACTUAL_MAIL_SWEEP=0 FAKE_UNREADY="5151 6262"
+run ACTUAL_MAIL_SWEEP=0 FAKE_UNREADY="5151 6262"
+check "the first stuck message alerts on its third run" "1" "$(wc -l <"$ALERTS")"
+run ACTUAL_MAIL_SWEEP=0 FAKE_UNREADY=6262
+check "and a second one due the very next run alerts too" "2" "$(wc -l <"$ALERTS")"
+check "with neither uid in what was sent" "0" "$(grep -cE '5151|6262' "$PAYLOADS")"
+rm -f "$T/home"/.unready-* "$T/home/runs/unparsed.log"
 
 # The budget spends on DELIVERY, not on the attempt. It used to stamp the slot before the curl, so
 # a revoked webhook -- 401, forever -- cost one attempt and one REJECTED line, and every run after
@@ -772,6 +875,189 @@ check "ACTUAL_MAIL_DRY_RUN set in the environment reaches the container" "yes" \
 run ACTUAL_MAIL_SWEEP=0
 check "and is absent when unset, so cron is unchanged" "no" \
       "$(grep -q 'ACTUAL_MAIL_DRY_RUN' "$DOCKERARGS" && echo yes || echo no)"
+
+# --- actual-mail-tend runs after a writing load and at every sweep ----------------------
+# tend works on what is already in Actual, so it only has a reason to run when a load wrote or
+# adopted something, or once a day on the sweep. Its failure is its own: the import already
+# succeeded and stays green.
+tendcalls() { grep -c 'actual-mail-tend.js' "$DOCKERARGS"; }
+printf 'ALERT_WEBHOOK_URL=http://127.0.0.1:9/stub\n' >"$T/home/config.env"
+rm -f "$T/home"/.last-alert-* "$T/home"/.fail-window-*; : >"$ALERTS"
+
+: >"$DOCKERARGS"
+run ACTUAL_MAIL_SWEEP=0
+check "tend runs after a load that imported something" "1" "$(tendcalls)"
+check "and an hourly tend does not ask for the balance" "0" \
+      "$(grep 'actual-mail-tend.js' "$DOCKERARGS" | grep -c -- '--balance')"
+: >"$DOCKERARGS"
+run ACTUAL_MAIL_SWEEP=0 FAKE_IMPORTED=0 FAKE_ADOPTED=1
+check "tend runs after a load that only adopted hand entries" "1" "$(tendcalls)"
+: >"$DOCKERARGS"
+run ACTUAL_MAIL_SWEEP=0 FAKE_IMPORTED=0
+check "tend does not run on an hourly run that imported nothing" "0" "$(tendcalls)"
+check "and the run log then carries no tend field" "0" \
+      "$(tail -1 "$T/home/runs/run.log" | grep -c 'tend=')"
+: >"$DOCKERARGS"
+run ACTUAL_MAIL_SWEEP=0 FAKE_EMPTY=1
+check "nor on an hourly run that extracted nothing" "0" "$(tendcalls)"
+: >"$DOCKERARGS"
+run ACTUAL_MAIL_SWEEP=1 FAKE_IMPORTED=0
+check "tend runs on every sweep, with --balance" "1" \
+      "$(grep 'actual-mail-tend.js' "$DOCKERARGS" | grep -c -- '--balance')"
+
+: >"$DOCKERARGS"
+run ACTUAL_MAIL_SWEEP=1
+check "the sweep passes --wise-since 60 days back to the extract" "1" \
+      "$(grep -v -- '--entrypoint' "$DOCKERARGS" | grep -cF -- "--wise-since $(date -d '60 days ago' +%F)")"
+check "tend's count line lands in run.log as tend=[…]" "1" \
+      "$(tail -1 "$T/home/runs/run.log" | grep -cF 'tend=[tend: 1 refund(s), 0 claim(s) split, 0 notice(s), wise ok]')"
+: >"$DOCKERARGS"
+run ACTUAL_MAIL_SWEEP=0
+check "and an hourly extract keeps Wise to its own window" "0" "$(grep -c -- '--wise-since' "$DOCKERARGS")"
+
+# The balance tend checks is the one the sweep's extract read, passed on; never one tend fetches.
+: >"$DOCKERARGS"
+run ACTUAL_MAIL_SWEEP=1 FAKE_WISE_BALANCE=-1234
+check "the sweep passes the extract's Wise balance to tend" "1" \
+      "$(grep 'actual-mail-tend.js' "$DOCKERARGS" | grep -c -- '-e ACTUAL_MAIL_WISE_BALANCE_CENTS=-1234 ')"
+check "and not to the loader" "0" \
+      "$(grep 'actual-mail-load.js' "$DOCKERARGS" | grep -c 'ACTUAL_MAIL_WISE_BALANCE_CENTS')"
+: >"$DOCKERARGS"
+run ACTUAL_MAIL_SWEEP=0
+check "an hourly tend gets no Wise balance" "1|0" \
+      "$(tendcalls)|$(grep 'actual-mail-tend.js' "$DOCKERARGS" | grep -c 'ACTUAL_MAIL_WISE_BALANCE_CENTS')"
+# The Wise source failed but the mail rows loaded: no figure, and tend says wise unknown. Its
+# could-not-check notice is dropped (R31): the source failure has its own channel, held by the
+# streak gate, and the notice would post past it and add a second reason.
+: >"$DOCKERARGS" ; : >"$PAYLOADS" ; : >"$ALERTS"
+rm -f "$T/home"/.last-alert-* "$T/home"/.fail-window-*
+run ACTUAL_MAIL_SWEEP=1 FAKE_EXTRACT_RC=1 FAKE_UNPARSED=0 FAKE_SOURCE_FAILED=wise
+check "a sweep whose Wise source failed passes tend no balance" "1|0" \
+      "$(tendcalls)|$(grep 'actual-mail-tend.js' "$DOCKERARGS" | grep -c 'ACTUAL_MAIL_WISE_BALANCE_CENTS')"
+check "and its could-not-check notice is not alerted, so the first failure stays quiet" "0|0" \
+      "$(grep -c 'Wise balance could not be checked' "$PAYLOADS")|$(wc -l <"$ALERTS")"
+check "and run.log records wise unknown, with the source failure as the only reason" "1|1" \
+      "$(tail -1 "$T/home/runs/run.log" | grep -cF '1 notice(s), wise unknown]')|$(tail -1 "$T/home/runs/run.log" | grep -cF 'reason=[extract: SOURCE FAILED wise quiet[')"
+# Wise succeeded but printed no balance: nothing else reports that, so the notice is kept.
+: >"$PAYLOADS"
+rm -f "$T/home"/.last-alert-* "$T/home"/.fail-window-*
+run ACTUAL_MAIL_SWEEP=1 FAKE_NO_WISE_BALANCE=1
+check "a sweep with Wise up but no balance line alerts the could-not-check notice" "1|1" \
+      "$(grep -c 'Wise balance could not be checked' "$PAYLOADS")|$(tail -1 "$T/home/runs/run.log" | grep -cF 'reason=[notice: Wise balance could not be checked')"
+# The balance line is a value: it never reaches an alert, and a balance that moved is not news.
+: >"$ALERTS" ; : >"$PAYLOADS"
+rm -f "$T/home"/.last-alert-* "$T/home"/.fail-window-*
+run ACTUAL_MAIL_SWEEP=0 FAKE_EXTRACT_RC=3 FAKE_WISE_BALANCE=100
+run ACTUAL_MAIL_SWEEP=0 FAKE_EXTRACT_RC=3 FAKE_WISE_BALANCE=200
+check "a moving Wise balance does not make a standing extract failure news" "1" "$(wc -l <"$ALERTS")"
+check "and the balance line never reaches a payload" "0" "$(grep -c 'WISE_BALANCE_CENTS' "$PAYLOADS")"
+rm -f "$T/home"/.last-alert-* "$T/home"/.fail-window-*
+
+# tend.env holds the container-only tend settings. run.sh sources config.env, where a value with a
+# space ran its second word as a command; tend.env is never sourced, only handed to docker.
+cat >"$T/bin/Payer" <<'STUB'
+#!/bin/bash
+: >"$PAYER_RAN"
+STUB
+chmod +x "$T/bin/Payer"
+export PAYER_RAN="$T/payer-ran" TENDENV="$T/tendenv.log"
+printf 'ACTUAL_MAIL_CLAIM_PAYER=Some Payer Ltd\n' >"$T/home/tend.env"
+: >"$DOCKERARGS" ; : >"$TENDENV" ; rm -f "$PAYER_RAN"
+run ACTUAL_MAIL_SWEEP=0
+check "tend.env reaches the loader and tend as an --env-file, and not the extract" "1|1|0" \
+      "$(grep 'actual-mail-load.js' "$DOCKERARGS" | grep -cF -- "--env-file $T/home/tend.env")|$(grep 'actual-mail-tend.js' "$DOCKERARGS" | grep -cF -- "--env-file $T/home/tend.env")|$(grep -v -- '--entrypoint' "$DOCKERARGS" | grep -cF -- 'tend.env')"
+check "a two-word payer in tend.env arrives whole" "2|2" \
+      "$(wc -l <"$TENDENV")|$(grep -cx 'ACTUAL_MAIL_CLAIM_PAYER=Some Payer Ltd' "$TENDENV")"
+check "and nothing in it is run as a command" "no" "$([ -e "$PAYER_RAN" ] && echo yes || echo no)"
+printf 'ACTUAL_MAIL_CLAIM_PAYER="Some Payer Ltd"\n' >"$T/home/tend.env"
+: >"$DOCKERARGS"
+run ACTUAL_MAIL_SWEEP=0
+check "a quoted value in tend.env is refused like one in config.env" "0|1" \
+      "$(grep -c 'actual-mail' "$DOCKERARGS")|$(tail -1 "$T/home/runs/run.log" | grep -c 'extract=aborted')"
+rm -f "$T/home/tend.env"
+: >"$DOCKERARGS"
+run ACTUAL_MAIL_SWEEP=0
+check "without tend.env no extra --env-file is passed" "0" "$(grep -c 'tend.env' "$DOCKERARGS")"
+unset TENDENV
+rm -f "$T/home"/.last-alert-*
+
+# A tend failure is reported, and is not an import failure: no exit code, no down-beat, and
+# catch-up still counts the run as clean.
+: >"$ALERTS" ; : >"$PUSHES" ; : >"$PAYLOADS"
+rm -f "$T/home"/.last-alert-* "$T/home/.last-clean"
+run ACTUAL_MAIL_SWEEP=0 FAKE_TEND_RC=1 HEARTBEAT_URL="$HB"
+RC_TEND=$?
+check "a failing tend leaves the run green and logs tend=1 with one alert" "0|1|extract=0 load=0|1|up" \
+      "$RC_TEND|$(tail -1 "$T/home/runs/run.log" | grep -cF 'tend=[1]')|$(tail -1 "$T/home/runs/run.log" | grep -oE 'extract=[^ ]+ load=[^ ]+')|$(wc -l <"$ALERTS")|$(grep -oE 'status=(up|down)' "$PUSHES" | tail -1 | cut -d= -f2)"
+check "and the alert is tend's composed line" "1" "$(tail -1 "$PAYLOADS" | grep -c 'tend could not')"
+check "and catch-up's stamp still moves" "yes" "$([ -f "$T/home/.last-clean" ] && echo yes || echo no)"
+run ACTUAL_MAIL_SWEEP=0 FAKE_TEND_RC=1
+check "and a standing tend failure alerts once an hour at most" "1" "$(wc -l <"$ALERTS")"
+# A quiet hour never ran tend, so it cannot say the failure cleared.
+run ACTUAL_MAIL_SWEEP=0 FAKE_IMPORTED=0
+run ACTUAL_MAIL_SWEEP=0 FAKE_TEND_RC=1
+check "nor after an hour that never ran it" "1" "$(wc -l <"$ALERTS")"
+
+# A notice rides on a clean run, so the clean-run forget must not clear it while it stands.
+: >"$ALERTS" ; : >"$PAYLOADS" ; : >"$PUSHES"
+rm -f "$T/home"/.last-alert-*
+run ACTUAL_MAIL_SWEEP=0 FAKE_TEND_NOTICE='1 claim payout left unsplit' HEARTBEAT_URL="$HB"
+run ACTUAL_MAIL_SWEEP=0 FAKE_TEND_NOTICE='1 claim payout left unsplit'
+check "a notice line alerts once an hour at most" "1" "$(wc -l <"$ALERTS")"
+check "and sends the notice's own words" "1" "$(head -1 "$PAYLOADS" | grep -c 'claim payout left unsplit')"
+check "and is information, not a failure: the heartbeat stays up" "up" \
+      "$(grep -oE 'status=(up|down)' "$PUSHES" | tail -1 | cut -d= -f2)"
+run ACTUAL_MAIL_SWEEP=0 FAKE_LOAD_NOTICE='2 incoming row(s) matched hand entries ambiguously, written as new'
+check "and the loader's notice alerts on the same channel" "2" "$(wc -l <"$ALERTS")"
+run ACTUAL_MAIL_SWEEP=0
+run ACTUAL_MAIL_SWEEP=0 FAKE_TEND_NOTICE='1 claim payout left unsplit'
+check "a notice that cleared and came back is news again" "3" "$(wc -l <"$ALERTS")"
+
+# The balance check is the sweep's, and a sweep that found no rows still has a balance to check.
+: >"$ALERTS" ; : >"$PAYLOADS" ; : >"$DOCKERARGS"
+rm -f "$T/home"/.last-alert-*
+run ACTUAL_MAIL_SWEEP=1 FAKE_EMPTY=1
+check "an empty sweep still runs tend with --balance" "1" \
+      "$(grep 'actual-mail-tend.js' "$DOCKERARGS" | grep -c -- '--balance')"
+check "and the empty-sweep alert still fires" "1|1" \
+      "$(wc -l <"$ALERTS")|$(grep -c 'sweep found nothing' "$PAYLOADS")"
+
+# A rehearsal rehearses tend too: it runs with the dry run forwarded and says what it WOULD do,
+# and the run still fails as a dry run.
+: >"$DOCKERARGS"
+rm -f "$T/home"/.last-alert-*
+DRY_OUT="$(env ACTUAL_MAIL_SWEEP=1 ACTUAL_MAIL_DRY_RUN=1 FAKE_DRY=1 "$T/home/run.sh" 2>/dev/null)"
+RC_DRY_TEND=$?
+check "a dry-run sweep still runs tend, with the dry run forwarded" "1" \
+      "$(grep 'actual-mail-tend.js' "$DOCKERARGS" | grep -c 'ACTUAL_MAIL_DRY_RUN=1')"
+check "and tend's WOULD line reaches stdout" "1" "$(printf '%s\n' "$DRY_OUT" | grep -c '^WOULD FILE ')"
+check "and the run still exits 2" "2" "$RC_DRY_TEND"
+
+# Every notice line reaches the webhook as written, commas and all, in the one alert.
+: >"$ALERTS" ; : >"$PAYLOADS"
+rm -f "$T/home"/.last-alert-*
+run ACTUAL_MAIL_SWEEP=1 \
+    FAKE_LOAD_NOTICE='2 incoming row(s) matched hand entries ambiguously, written as new' \
+    FAKE_TEND_NOTICE='claim payout left for you (no open claims)' \
+    FAKE_TEND_WISE_NOTICE='Wise balance differs from Actual, the likely rows are listed on the host'
+check "a loader notice, a claim notice and a Wise notice all reach the one payload" "1|1|1|1" \
+      "$(wc -l <"$ALERTS")|$(grep -c 'ambiguously, written as new' "$PAYLOADS")|$(grep -c 'claim payout left for you (no open claims)' "$PAYLOADS")|$(grep -c 'Wise balance differs from Actual, the likely rows are listed on the host' "$PAYLOADS")"
+: >"$PAYLOADS"
+rm -f "$T/home"/.last-alert-*
+run ACTUAL_MAIL_SWEEP=1 FAKE_TEND_MANY=12
+check "a long run of notices is capped, saying how many more" "1|1|0" \
+      "$(grep -c 'claim payout 10 left' "$PAYLOADS")|$(grep -c 'and 2 more' "$PAYLOADS")|$(grep -c 'claim payout 11 left' "$PAYLOADS")"
+
+# The loader's notices are taken before any exit, so a failed load still sends them.
+: >"$PAYLOADS"
+rm -f "$T/home"/.last-alert-*
+run ACTUAL_MAIL_SWEEP=0 FAKE_LOAD_RC=5 FAKE_LOAD_NOTICE='2 incoming row(s) matched hand entries ambiguously, written as new'
+check "a load that fails still sends the notices it printed" "1" "$(grep -c 'ambiguously, written as new' "$PAYLOADS")"
+: >"$PAYLOADS"
+rm -f "$T/home"/.last-alert-*
+run ACTUAL_MAIL_SWEEP=0 FAKE_DRY=1 FAKE_LOAD_NOTICE='2 incoming row(s) matched hand entries ambiguously, would be written as new'
+check "and so does a dry run" "1" "$(grep -c 'would be written as new' "$PAYLOADS")"
+rm -f "$T/home"/.last-alert-*
 
 printf '\n%s\n' "$([ $FAILURES -eq 0 ] && echo 'all checks passed' || echo "$FAILURES check(s) failed")"
 exit $((FAILURES > 0))
