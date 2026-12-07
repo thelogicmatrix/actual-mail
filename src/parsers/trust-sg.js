@@ -67,6 +67,14 @@ const PARSERS = [
     'cancel', false),
   cardLike(String.raw`We${APOS}ve refunded ${AMT} from (.+?) to your Trust card on ${WHEN}`,
     'refund', false),
+  // Partial reversal, first seen 2026-11-22: the merchant and date come BEFORE the amount, so
+  // the groups do not fit cardLike. Positive for the same reason as a refund.
+  { re: new RegExp(String.raw`We${APOS}ve partially reversed your purchase at (.+?) on ${WHEN}\. `
+      + String.raw`${AMT} is released to your Trust ${CARD}card`),
+    build: (m, ref) => makeRow({
+      source: 'trust', account: 'card', date: isoDate(m[2], m[3], m[4], m[5]),
+      amount: money(m[7], false), currency: cur(m[6]), payee: m[1].trim(),
+      type: 'refund', rawRef: ref }) },
 
   transferLike(
     String.raw`Your PayNow transfer of ${AMT} from A/C ending (\d{4}) to (.+?) on ${WHEN} is successful`,

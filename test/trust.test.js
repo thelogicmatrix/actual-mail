@@ -118,6 +118,18 @@ test('overseas refund is positive and comes back in SGD', () => {
   assert.equal(row.amount, '13.44');
 });
 
+// First seen 2026-11-22. The merchant comes BEFORE the amount here, the reverse of every other
+// card template, and it unparsed for a week while the alert channel was misconfigured.
+test('partial reversal is positive, with the amount released after the date', () => {
+  const row = parseTrust(fixture('partial-reversal'), '<r15>', 'Transaction partially reversed');
+  assert.equal(row.type, 'refund');
+  assert.equal(row.account, 'card');
+  assert.equal(row.currency, 'SGD');
+  assert.equal(row.amount, '1.70');
+  assert.equal(row.payee, 'TEST MERCHANT SG');
+  assert.equal(row.date, '2025-11-22T11:52:00+08:00');
+});
+
 test('a non-transactional notice is ignored, not unparsed', () => {
   const r = parseTrust(fixture('ignore-payee-added'), '<r14>', 'New payee successfully added');
   assert.equal(r.ignored, true);

@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import * as api from '@actual-app/api';
 import { loadRows, sgDay, inScope, fxDatesFor, splitUntracked, NO_INBOUND_ALERT, UNTRACKED } from '../src/load/load.js';
 import { fetchRates, makeRateLookup, DEFAULT_MARKUP } from '../src/load/fx.js';
+import { clientVersion, serverVersion, driftLine, versionOkLine, isSchemaTooNew }
+  from '../src/load/version.js';
 
 const USAGE = `actual-mail-load - normalised transaction rows on stdin -> Actual Budget
 
@@ -87,7 +89,9 @@ try {
 } catch (e) {
   console.error(e.code === 'ENOENT'
     ? `ACTUAL_MAIL_MAPPING points at ${mappingPath}, which does not exist. Copy mapping.example.json and fill in your account ids.`
-    : `${mappingPath} is not valid JSON: ${e.message}`);
+    : e.code === 'EACCES'
+      ? `${mappingPath} is not readable by this process (the image runs as uid 1000). chmod 644 it.`
+      : `${mappingPath} is not valid JSON: ${e.message}`);
   process.exit(1);
 }
 
@@ -317,6 +321,16 @@ const dataDir = process.env.ACTUAL_DATA_DIR
   ?? fileURLToPath(new URL('../.actual-cache', import.meta.url));
 mkdirSync(dataDir, { recursive: true });
 
+// A warning, not a refusal: until a newer client migrates the budget, this one still loads
+// fine, and refusing would turn the early warning into the outage it warns about. run.sh reads
+// the `version drift:` line and alerts on it. See src/load/version.js.
+const client = clientVersion();
+const server = await serverVersion(process.env.ACTUAL_SERVER_URL);
+const drift = driftLine(server, client);
+const versionOk = versionOkLine(server, client);
+if (drift) console.error(drift);
+if (versionOk) console.error(versionOk);
+
 await api.init({
   dataDir,
   serverURL: process.env.ACTUAL_SERVER_URL,
@@ -327,9 +341,24 @@ try {
   // Two passwords: the budget file is end-to-end encrypted, so downloadBudget needs the
   // file's own encryption password. Supplying only the server password authenticates fine
   // and then fails here — a failure that reads like a sync problem, not a missing secret.
-  await api.downloadBudget(process.env.ACTUAL_SYNC_ID, {
-    password: process.env.ACTUAL_BUDGET_PASSWORD,
-  });
+  try {
+    await api.downloadBudget(process.env.ACTUAL_SYNC_ID, {
+      password: process.env.ACTUAL_BUDGET_PASSWORD,
+    });
+  } catch (err) {
+    // Uncaught, this was a stack trace whose first line is a path inside node_modules, and that
+    // path is all run.log kept for the whole 2026-12-03 outage. Name the fault and the fix.
+    if (isSchemaTooNew(err)) {
+      // `actual-mail:` marks a line this file composed, which run.sh sends as written.
+      console.error(`actual-mail: the budget uses a newer schema than @actual-app/api ${client ?? '(unknown)'}`
+        + `${server ? ` (server ${server})` : ''}. A newer Actual client migrated it. Bump the pin in `
+        + 'package.json to the server version and rebuild the image.');
+      // process.exit skips the outer finally, so shut down here. Nothing was written yet.
+      await api.shutdown().catch(() => {});
+      process.exit(1);
+    }
+    throw err;
+  }
 
   // Actual links both sides of a transfer when the payee is the target account's transfer
   // payee, so pot moves need that lookup.
@@ -375,10 +404,21 @@ try {
     local(`${dryRun ? 'WOULD DELETE' : 'DELETED'} ${txnId} in ${accountId}`
       + '  (stale leg, replaced by a transfer)');
 
+  // Records every transaction this run actually wrote, as `WROTE <date> <imported_id>` on stdout,
+  // after Actual accepted it. run.sh saves those lines as this run's manifest, the only safe input
+  // to actual-mail-undo: the archive also holds rows earlier runs wrote. An imported_id is a hash,
+  // not budget data. Every other method is the real api, so the write path is unchanged.
+  const recorder = { ...api,
+    addTransactions: async (accountId, txns, opts) => {
+      const result = await api.addTransactions(accountId, txns, opts);
+      for (const t of txns) if (t.imported_id) local(`WROTE ${t.date} ${t.imported_id}`);
+      return result;
+    } };
+
   const { imported, converted, skipped, alreadyPresent, untracked,
           transfers, transfersAlreadySeparate, transfersRelinked, mirrorsCleared,
           ambiguous } = await loadRows(
-    rows, mapping, dryRun ? sink : api, rateLookup,
+    rows, mapping, dryRun ? sink : recorder, rateLookup,
     { reconciledThrough, transferPayeeFor, onTransfer, onDelete });
 
   const tail = `${converted ? `, ${converted} FX-estimated` : ''}`

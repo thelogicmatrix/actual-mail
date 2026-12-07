@@ -21,7 +21,8 @@
   ],
   "bin": {
     "actual-mail": "bin/actual-mail.js",
-    "actual-mail-load": "bin/actual-mail-load.js"
+    "actual-mail-load": "bin/actual-mail-load.js",
+    "actual-mail-undo": "bin/actual-mail-undo.js"
   },
   "dependencies": {
     "@actual-app/api": "26.12.0",

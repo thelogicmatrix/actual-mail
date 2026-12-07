@@ -561,6 +561,24 @@ log freshness is not evidence the feed ran. Its irreducible limit is stated in t
 if `config.env` is what went missing, neither script can alert, and closing that needs a
 checker on another host.
 
+After downtime the window widens on its own. `run.sh` stamps `.last-clean` when both halves
+succeed, and a later run reaches back past that stamp with a day's margin, up to 45 days. A
+seven-day sweep alone lost every row older than its window after an outage longer than a week.
+Past 45 days `reason=` says `catch-up capped`, and older rows need a manual run with an explicit
+`ACTUAL_MAIL_WINDOW_DAYS`. A window set by the caller is never widened.
+
+The loader compares the Actual server's version (from its `/info` endpoint) with its own
+`@actual-app/api`. When the server is ahead it prints a `version drift:` line, and `run.sh` alerts
+on it while the heartbeat stays up, because loads still work. They stop when a newer client (the
+web app, a phone, a script) opens the budget and migrates its schema. From then on every load fails
+with `the budget uses a newer schema`. Either way the fix is the same: set the `@actual-app/api` pin
+in `package.json` to the server's version and rebuild the image.
+
+The image runs as the `node` user (uid 1000), not root. Run as root, `run.sh` hands `cache/` to
+uid 1000 itself. Run as anyone else, `chown -R 1000:1000 cache` once before the first run.
+
+The sweep deletes `runs/*.jsonl` archives older than 400 days. The logs are kept.
+
 ## Your data
 
 This repo is about your bank transactions, so the files it produces are as sensitive as your

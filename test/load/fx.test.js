@@ -69,3 +69,47 @@ test('fetchRates bounds the request, so a quiet socket cannot hang the loader', 
   assert.ok(opts?.signal, 'no abort signal reached fetch — an unbounded call holds the flock');
   assert.equal(typeof opts.signal.aborted, 'boolean', 'the signal should be a real AbortSignal');
 });
+
+test('fetchRates rides out a DNS blip, like the other two network callers', async () => {
+  let calls = 0;
+  const fake = async () => {
+    calls += 1;
+    if (calls === 1) throw new TypeError('fetch failed', { cause: { code: 'EAI_AGAIN' } });
+    return { ok: true, json: async () => ({ date: '2026-08-01', rates: { USD: 0.75 } }) };
+  };
+  const out = await fetchRates(['2026-08-01'], fake, 'SGD', { baseMs: 1 });
+  assert.equal(calls, 2);
+  assert.equal(out.get('2026-08-01').rateDate, '2026-08-01');
+});
+
+test('fetchRates retries a timed-out request', async () => {
+  let calls = 0;
+  const fake = async () => {
+    calls += 1;
+    if (calls === 1) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    return { ok: true, json: async () => ({ date: '2026-08-01', rates: {} }) };
+  };
+  await fetchRates(['2026-08-01'], fake, 'SGD', { baseMs: 1 });
+  assert.equal(calls, 2);
+});
+
+test('fetchRates does not retry an HTTP error', async () => {
+  let calls = 0;
+  const fake = async () => { calls += 1; return { ok: false, status: 404 }; };
+  await assert.rejects(fetchRates(['2026-08-01'], fake, 'SGD', { baseMs: 1 }), /HTTP 404/);
+  assert.equal(calls, 1);
+});
+
+test('fetchRates retries a body that times out after the headers arrived', async () => {
+  let calls = 0;
+  const fake = async () => {
+    calls += 1;
+    const first = calls === 1;
+    return { ok: true, json: async () => {
+      if (first) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      return { date: '2026-08-01', rates: {} };
+    } };
+  };
+  await fetchRates(['2026-08-01'], fake, 'SGD', { baseMs: 1 });
+  assert.equal(calls, 2);
+});

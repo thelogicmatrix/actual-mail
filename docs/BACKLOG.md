@@ -54,24 +54,26 @@ day; these are the remainder, with the reason each was deferred rather than done
   and the read-then-write race (limitation 6). Deferred because it introduces a second source of
   truth about what was imported, and a ledger that drifts from the budget is worse than the
   window it replaces. `runs/*.jsonl` already carries every id, so the input exists.
-- **`scripts/undo-run.js <runs/DATE.jsonl>`.** Read the ids, delete the matching transactions,
-  print each one. ~30 lines against an existing format, and it turns "there is no undo" into a
-  documented command. The strongest single item left.
-- **Retention on `runs/`.** Plaintext transaction history, one file a day, never pruned and never
-  rotated. Needs a stated window, and pruning must happen after the new archive is written.
-- **`npm audit --audit-level=high` in CI, plus dependabot.** Three high-severity advisories are
-  live today via `adm-zip` under `@actual-app/api`, fixed in 26.8.0 — but that is the bump this
-  project deliberately pinned back, so it needs a money-path differential first.
-- **`npm ci --ignore-scripts` in the Dockerfile.** `better-sqlite3` runs `prebuild-install`,
-  which is deprecated and fetches a native binary with no checksum or signature check.
-- **`USER node` in the Dockerfile.** Files written into the `cache/` bind mount are root-owned.
-- **A high-water mark for Wise.** The window is a fixed 30 days with no record of the last
-  success, so an outage longer than that loses data permanently. IMAP self-heals; Wise does not.
-- **Range request for FX rates.** One HTTP round trip per distinct date, unretried, and the only
-  network caller on the money path without a retry wrapper. (The missing *timeout* was a separate
-  defect and is closed 2026-08-05: a bound is independent of the range work and was one argument.
-  Without it a socket that accepted the connection and went quiet hung the loader indefinitely,
-  holding the flock.)
+- ~~**Undo for one run.**~~ Closed 2026-12-07: the loader prints `WROTE <date> <id>` for each
+  transaction Actual accepted, run.sh saves them as `runs/written/<run>.ids`, and
+  `bin/actual-mail-undo.js` reads that manifest and lists the matches, OPEN or CHECK. It never
+  deletes. `--apply` was built and withdrawn after two review rounds: an imported_id cannot prove
+  which run made a transaction (a later run re-imports the same id after a deletion, and Actual can
+  merge a transfer mirror with an earlier import), and a split's transfer sits on its parts.
+  Deleting by script needs the Actual transaction ids each run created, which `addTransactions`
+  does not return.
+- ~~**Retention on `runs/`.**~~ Closed 2026-12-07: the sweep deletes archives older than 400 days,
+  after today's archive is written.
+- ~~**`npm audit --audit-level=high` in CI.**~~ Closed 2026-12-07: the pin reached 26.12.0, which
+  cleared `adm-zip`, and `npm audit fix` cleared mailparser's tree. CI fails on a high runtime
+  advisory. Dependabot is still not set up.
+- ~~**`npm ci --ignore-scripts` in the Dockerfile.**~~ Closed 2026-12-07 (#9).
+- ~~**`USER node` in the Dockerfile.**~~ Closed 2026-12-07: run.sh hands `cache/` to uid 1000.
+- ~~**A high-water mark for Wise.**~~ Closed 2026-12-07: run.sh widens the window back to the last
+  clean run (`.last-clean`), up to 45 days, for every source.
+- ~~**Range request for FX rates.**~~ Retry closed 2026-12-07: FX fetches use the shared retry
+  policy plus a timeout retry. The range request was dropped, because the single-date endpoint is
+  what serves a weekend its previous business day's rate.
 - **README order.** A 119-line configuration reference sits ahead of "Known limitations", which
   starts 88% down the file — the facts that decide whether the tool fits you are ranked last.
 - **The tutorial's worked example is only half executable.** Its published row id was wrong for

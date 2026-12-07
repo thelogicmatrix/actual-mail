@@ -56,6 +56,30 @@ SWEEP="${CALLER_SWEEP:-${ACTUAL_MAIL_SWEEP:-1}}"
 WINDOW_DAYS="${CALLER_WINDOW_DAYS:-${ACTUAL_MAIL_WINDOW_DAYS:-7}}"
 [ "$SWEEP" = "1" ] || WINDOW_DAYS="${CALLER_WINDOW_DAYS:-${ACTUAL_MAIL_WINDOW_DAYS:-1}}"
 
+# Catch-up. The sweep reaches back 7 days, so an outage longer than that lost every row older
+# than the window for good: IMAP and Wise both still had them, nothing asked. `.last-clean` is
+# stamped by log_run only when both stages succeeded, and the window here reaches back past it
+# with a day's margin. Dedupe makes the overlap free. Capped, because past a point the run is a
+# backfill someone should be watching. An explicit window from the CALLER is left alone: that is
+# a deliberate backfill or rehearsal and already says how far to look.
+#
+# NEEDED_DAYS is the gap whatever the caller asked for, because log_run moves the stamp only when
+# a clean run's window covered it. Otherwise a one-day manual run, after a twenty-day outage,
+# erased the other nineteen. The stamp takes the run's START time, so a row that lands mid-run
+# is still inside the next window.
+MAX_CATCHUP_DAYS=45
+CATCHUP_CAPPED=0
+NEEDED_DAYS=0
+RUN_START="$(date +%s)"
+if [ -f "$HERE/.last-clean" ]; then
+  gap=$(( (RUN_START - $(stat -c %Y "$HERE/.last-clean")) / 86400 ))
+  [ "$gap" -ge 1 ] && NEEDED_DAYS=$((gap + 2))
+fi
+if [ -z "$CALLER_WINDOW_DAYS" ] && [ "$NEEDED_DAYS" -gt "$WINDOW_DAYS" ]; then
+  WINDOW_DAYS=$NEEDED_DAYS
+  [ "$WINDOW_DAYS" -le "$MAX_CATCHUP_DAYS" ] || { WINDOW_DAYS=$MAX_CATCHUP_DAYS; CATCHUP_CAPPED=1; }
+fi
+
 # The sweep owns the day's archive. An hourly run writes beside it rather than over it:
 # same-day truncation would leave a file named for a 7-day question holding one day of
 # answer, and the archive exists precisely so "why did this row appear" stays answerable.
@@ -141,6 +165,10 @@ ERR="$(mktemp)"
 # hand could be told apart afterwards. A DNS blip and a bank redesigning its emails are the
 # same line in this log, and they want opposite responses.
 log_run() {
+  # Said in the log line, never silently: rows older than the capped window may be gone.
+  [ "$CATCHUP_CAPPED" = "1" ] && REASON="${REASON:+$REASON | }catch-up capped at ${MAX_CATCHUP_DAYS}d, older rows not fetched"
+  [ -n "${PRUNE_NOTE:-}" ] && REASON="${REASON:+$REASON | }$PRUNE_NOTE"
+  [ -n "${MANIFEST_NOTE:-}" ] && REASON="${REASON:+$REASON | }$MANIFEST_NOTE"
   printf '%s mode=%s window=%sd extract=%s load=%s%s%s%s\n' \
     "$(date -Is)" "$([ "$SWEEP" = "1" ] && echo sweep || echo hourly)" \
     "$WINDOW_DAYS" "${EXTRACT_RC:-aborted}" "${LOAD_RC:-n/a}" \
@@ -154,7 +182,7 @@ log_run() {
   # be the one thing that beats up.
   # A dry run is the third way to reach the end of this script with two zeroes and nothing
   # written, and the only one where the loader itself reported success.
-  if [ "${EXTRACT_RC:-}" = "0" ] && [ "${LOAD_RC:-0}" = "0" ] \
+  if [ "${EXTRACT_RC:-}" = "0" ] && [ "${LOAD_RC:-0}" = "0" ] && [ "${RUN_FAILED:-0}" = "0" ] \
      && [ "${SWEEP_EMPTY:-0}" = "0" ] && [ "${DRY_RUN_HELD:-0}" = "0" ]; then
     heartbeat up "${COUNTS:-no rows in window}"
   elif [ "${DRY_RUN_HELD:-0}" = "1" ]; then
@@ -169,9 +197,22 @@ log_run() {
   # skipped and ABORT paths above -- so a deployment whose every run bailed out immediately kept
   # run.log fresh and the dead-man's switch never fired.
   : >"$RUNS/.last-complete"
+  # Catch-up's anchor (top of file). Only a run that is clean by the heartbeat's own test, and
+  # whose window covered the outstanding gap, or reached the cap, which is as far as any run
+  # goes. An empty sweep is not clean: it is the "mail stopped reaching the search" anomaly.
+  if [ "${EXTRACT_RC:-}" = "0" ] && [ "${LOAD_RC:-0}" = "0" ] && [ "${RUN_FAILED:-0}" = "0" ] \
+     && [ "${SWEEP_EMPTY:-0}" = "0" ] && [ "${DRY_RUN_HELD:-0}" = "0" ] \
+     && { [ "$WINDOW_DAYS" -ge "$NEEDED_DAYS" ] || [ "$CATCHUP_CAPPED" = "1" ]; } \
+     && { [ "$NEEDED_DAYS" = "0" ] || [ "${PRODUCED:-0}" = "1" ]; }; then
+    # That last test: a window widened over a gap of days that extracted nothing at all is the
+    # empty-sweep anomaly again, whatever the cadence, so it does not count as covering the gap.
+    touch -d "@$RUN_START" "$HERE/.last-clean"
+  fi
   rm -f "$ERR"
 }
 COUNTS=""
+PRUNE_NOTE=""
+MANIFEST_NOTE=""
 REASON=""
 DETAIL=""
 STREAK_NOTE=""
@@ -233,6 +274,13 @@ fail_reason() {   # fail_reason <errfile>
   # same bytes on the maintainer's host, on the Unraid host (LANG unset) and on a CI runner
   # (UTF-8 by default) — not three orderings of the same fault.
   r="$(grep -oE 'SOURCE FAILED [a-z0-9-]+|matched no parser' "$1" 2>/dev/null | LC_ALL=C sort -u | tr '\n' ';' | sed 's/;$//')"
+  # A line the loader composed itself (`actual-mail: ...`) names the fault in words chosen to be
+  # safe to send, so it wins. Then the message of an uncaught throw: Node prints the FILE LOCATION
+  # first and the message four lines later, so the first-line fallback below recorded
+  # `/app/node_modules/.../index.js:<line>` for every run of the 2026-12-03 outage while the
+  # message said invalid-schema.
+  [ -n "$r" ] || r="$(grep -m1 -E '^actual-mail: ' "$1" 2>/dev/null)"
+  [ -n "$r" ] || r="$(grep -m1 -E '^[A-Za-z]*Error( \[[A-Z_]+\])?: ' "$1" 2>/dev/null)"
   [ -n "$r" ] || r="$(grep -vE '^[0-9]+ (row|message)\(s\)' "$1" 2>/dev/null | head -1)"
   printf '%s' "$(printf '%s' "$r" | tr -d ',' | tr -s ' ' | cut -c1-120)"
 }
@@ -361,6 +409,12 @@ alert() {
   # free, and taking it from the curated line instead would fold two distinct faults with the same
   # reason into one budget slot.
   body="$(fail_reason "$3")"
+  # An uncaught exception's message is library text, not ours, and can name budget ids (an
+  # account with no transfer payee throws with its id). run.log keeps the message. The webhook
+  # gets the class only.
+  if [[ "$body" =~ ^([A-Za-z]*Error)(\ \[[A-Z_]+\])?:\  ]]; then
+    body="${BASH_REMATCH[1]} (uncaught, the message is in runs/run.log)"
+  fi
   [ -n "$body" ] || body='no recognisable reason line'
   body="$body
 (full output stays on the host, in runs/run.log and this run's stderr)"
@@ -388,6 +442,26 @@ alert() {
   esac
 }
 
+# forget_alerts <errfile> -- a clean run forgets the last failure on every channel, so the same
+# error recurring next week is news again instead of a duplicate the hourly guard swallows.
+#
+# Drift is the exception. It rides on clean runs, and only the loader can say it has cleared, by
+# printing `version ok:` after comparing. A quiet hour never reaches the loader, and a failed
+# /info probe compares nothing, so neither may forget it, or the alert repeats every time a row
+# arrives.
+forget_alerts() {
+  local f
+  for f in "$HERE"/.last-alert-*; do
+    [ -e "$f" ] || continue
+    if [ "$f" = "$HERE/.last-alert-drift" ] && ! grep -q '^version ok:' "$1" 2>/dev/null; then
+      continue
+    fi
+    # Same shape: a manifest that failed to save THIS run is still failing, however clean the rest.
+    [ "$f" = "$HERE/.last-alert-manifest" ] && [ -n "${MANIFEST_NOTE:-}" ] && continue
+    rm -f "$f"
+  done
+}
+
 # A startup failure that alert() can still speak about. Everything below this point can
 # report itself; everything above it (a missing or unreadable config.env) cannot, because
 # that is where the webhook comes from.
@@ -403,6 +477,27 @@ die() {
 # read by `node --env-file` and MUST be quoted. See README.
 [ -f "$HERE/.env" ]         || die "missing $HERE/.env"
 [ -f "$HERE/mapping.json" ] || die "missing $HERE/mapping.json"
+
+# The image runs as `node` (uid 1000), not root, and the loader writes the Actual cache into a bind
+# mount. A cache the old root image wrote, or the mkdir above made, is root-owned and the loader
+# cannot write it. ANY file not owned by 1000 is the test, not the directory's owner: a rollback to
+# the root image writes root-owned files into a directory that is already 1000's. Under the lock,
+# so no run is writing while ownership moves. The root image can still write everything after, so
+# a rollback stays safe. Not root: the README's install step does this by hand.
+IMAGE_UID=1000
+if [ "$(id -u)" = "0" ] && [ -n "$(find "$HERE/cache" ! -uid "$IMAGE_UID" -print -quit)" ]; then
+  chown -R "$IMAGE_UID:$IMAGE_UID" "$HERE/cache" \
+    && [ -z "$(find "$HERE/cache" ! -uid "$IMAGE_UID" -print -quit)" ] \
+    || die "could not hand $HERE/cache to uid $IMAGE_UID, which the image runs as"
+fi
+# Read-only mounted into the container, so uid 1000 has to be able to read it where it is.
+# Linux checks exactly one class: the owner bits if the file is 1000's, else the group bits if its
+# group is 1000, else the other bits. Each clause below only applies where that class is the one.
+if [ -z "$(find "$HERE/mapping.json" \( -uid "$IMAGE_UID" -perm -u+r \) \
+           -o \( ! -uid "$IMAGE_UID" -gid "$IMAGE_UID" -perm -g+r \) \
+           -o \( ! -uid "$IMAGE_UID" ! -gid "$IMAGE_UID" -perm -o+r \))" ]; then
+  die "$HERE/mapping.json is not readable by uid $IMAGE_UID, which the image runs as (chmod 644 it)"
+fi
 
 # Refuse to run on quoted values rather than fail later as "invalid credentials".
 # `docker run --env-file` takes values literally, so KEY="secret" makes the quotes part of
@@ -469,7 +564,33 @@ EXTRACT_RC=$?
 # harmless; the damage was to the one field that exists to tell a healthy run from one silently
 # discarding everything.
 PRODUCED=0
-if [ -s "$TMPOUT" ]; then mv "$TMPOUT" "$OUT"; PRODUCED=1; else rm -f "$TMPOUT"; fi
+RUN_FAILED=0
+# Retention. The archives are plaintext transaction history, one or two files a day, and were
+# never pruned. 400 days keeps a year of "why did this row appear" plus margin, well past the 45
+# days catch-up can reach. Sweep only, and only once today's archive is in place, so a failed
+# extract never leaves the directory emptier than it found it. Logs are not archives and stay.
+RUNS_KEEP_DAYS=400
+if [ -s "$TMPOUT" ]; then
+  if mv "$TMPOUT" "$OUT"; then
+    PRODUCED=1
+    if [ "$SWEEP" = "1" ] && ! find "$RUNS" -maxdepth 2 -type f \( -name '*.jsonl' -o -name '*.ids' \) \
+         -mtime +"$RUNS_KEEP_DAYS" -delete 2>/dev/null; then
+      # A note, not REASON: the extract-failure handling below assigns REASON outright.
+      PRUNE_NOTE="retention: pruning runs/ failed"
+    fi
+  else
+    # A failed move used to leave PRODUCED=1 anyway, so the loader read whatever archive was
+    # already at $OUT (an earlier run's), the run exited 0 and catch-up moved on. Fail instead,
+    # and keep the fresh extraction where a person can load it by hand.
+    RUN_FAILED=1
+    REASON="${REASON:+$REASON | }archive: could not move the extraction into runs/, kept at $TMPOUT"
+    printf 'could not move the extraction into runs/. Nothing was loaded. The rows are kept on the host.\n' >"$ERR"
+    alert archive "could not archive the extraction, nothing loaded" "$ERR"
+    exit 2
+  fi
+else
+  rm -f "$TMPOUT"
+fi
 
 # Part 1 writes its good rows before setting a non-zero code, so an unrecognised email
 # must be shouted about WITHOUT discarding the batch that parsed correctly.
@@ -516,7 +637,7 @@ if [ "$PRODUCED" -eq 0 ]; then
   echo "no rows extracted; nothing to load" >&2
   # A clean run forgets, even a clean run with nothing in it: on a quiet night the reset
   # would otherwise never fire and a resolved fault would stay suppressed until the sweep.
-  [ $EXTRACT_RC -eq 0 ] && { rm -f "$HERE"/.last-alert-*; record_clean_run; }
+  [ $EXTRACT_RC -eq 0 ] && { forget_alerts "$ERR"; record_clean_run; }
 
   # A SWEEP that extracts nothing is an anomaly, not a state. The hourly top-up finding nothing
   # is ordinary -- most hours have no transactions -- but a 7-day window with zero rows means
@@ -542,9 +663,28 @@ if [ "$PRODUCED" -eq 0 ]; then
 fi
 
 # --- Part 2: rows -> Actual ------------------------------------------------------------
+LOADOUT="$(mktemp)"
 docker_run --entrypoint node "$IMAGE" /app/bin/actual-mail-load.js \
-  <"$OUT" 2>"$ERR"
+  <"$OUT" >"$LOADOUT" 2>"$ERR"
 LOAD_RC=$?
+# The loader names each transaction it wrote as `WROTE <date> <imported_id>`. Those lines are this
+# run's manifest, the input actual-mail-undo needs: the archive cannot serve, because it also holds
+# rows earlier runs wrote. Saved before LOAD_RC is looked at, because a load that failed partway
+# wrote something too, and that is the run most likely to need undoing. The rest of the loader's
+# stdout passes through as before.
+if grep -q '^WROTE ' "$LOADOUT"; then
+  if ! { mkdir -p "$RUNS/written" \
+         && grep '^WROTE ' "$LOADOUT" | cut -c7- >"$RUNS/written/$(date +%Y-%m-%dT%H%M%S).ids"; } 2>/dev/null; then
+    # The load still happened, so the run is not failed for this. But a missing record of what it
+    # wrote has to be said, never left as a quiet gap in runs/written.
+    MANIFEST_NOTE="manifest: could not save what this run wrote under runs/written"
+    printf 'could not save this run'"'"'s record of what it wrote under runs/written.\n' >"$ERR.manifest"
+    alert manifest "could not save the record of what this run wrote" "$ERR.manifest"
+    rm -f "$ERR.manifest"
+  fi
+fi
+grep -v '^WROTE ' "$LOADOUT"
+rm -f "$LOADOUT"
 
 if [ $LOAD_RC -ne 0 ]; then
   # Same blindness on this stage, so the same capture. An extract reason already set is kept:
@@ -576,7 +716,19 @@ fi
 # Carried into run.log by the exit trap. "extract=0 load=0" alone cannot tell a healthy run
 # apart from one where a stale reconciliation floor silently discarded everything.
 COUNTS="$(grep -E '^imported ' "$ERR" | tail -1)"
-# A clean run forgets the last failure on every channel, so the same error recurring next
-# week is news again instead of a duplicate the hourly guard swallows.
-[ $EXTRACT_RC -eq 0 ] && { rm -f "$HERE"/.last-alert-*; record_clean_run; }
+
+# The Actual server is ahead of this image's client (src/load/version.js). Loads still work until
+# a newer client migrates the budget, so the heartbeat stays up and the run is not failed. The
+# warning is the only window to rebuild before the outage, so it alerts, once an hour at most like
+# any standing fault, and again at every sweep.
+DRIFT=0
+if grep -q '^version drift:' "$ERR"; then
+  DRIFT=1
+  grep -m1 '^version drift:' "$ERR" >"$ERR.drift"
+  REASON="${REASON:+$REASON | }drift: $(fail_reason "$ERR.drift")"
+  alert drift "the Actual server is newer than this image's client" "$ERR.drift"
+  rm -f "$ERR.drift"
+fi
+
+[ $EXTRACT_RC -eq 0 ] && { forget_alerts "$ERR"; record_clean_run; }
 exit $EXTRACT_RC

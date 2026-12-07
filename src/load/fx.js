@@ -1,3 +1,5 @@
+import { retry, isTransient } from '../retry.js';
+
 // ECB reference rates via frankfurter.dev — free, no key, no account.
 // Requested base-currency-based so one call per date covers every currency.
 const API = 'https://api.frankfurter.dev/v1';
@@ -28,21 +30,26 @@ export function baseCurrency() {
   return process.env.BASE_CURRENCY || 'SGD';
 }
 
-// The only network caller on the money path without a retry wrapper, and it had no bound either
-// — so a frankfurter socket that accepted the connection and then went quiet would hang the
-// loader indefinitely, holding the flock, with nothing to say about it. The watchdog would be
-// the first to notice, 90 minutes later. The retry is still deliberately absent (BACKLOG wants a
-// range request rather than a wrapper), but a timeout is independent of that work and is one
-// argument.
+// Bounded, so a socket that accepted the connection and went quiet cannot hang the loader while
+// it holds the flock. Retried on the same policy as IMAP and Wise (src/retry.js), plus a timeout,
+// which is this caller's own transient fault. An HTTP error comes back as a response, not a
+// throw, so it is never retried. A range request (one call for all dates) was the alternative,
+// but the single-date endpoint is what serves a weekend its previous business day's rate.
 const FX_TIMEOUT_MS = 15_000;
+const fxTransient = (err) => err?.name === 'TimeoutError' || isTransient(err);
 
-export async function fetchRates(dates, fetchImpl = fetch, base = baseCurrency()) {
+export async function fetchRates(dates, fetchImpl = fetch, base = baseCurrency(), { baseMs } = {}) {
   const out = new Map();
   for (const date of new Set(dates)) {
-    const res = await fetchImpl(`${API}/${date}?base=${base}`,
-      { signal: AbortSignal.timeout(FX_TIMEOUT_MS) });
-    if (!res.ok) throw new Error(`FX rate lookup failed for ${date}: HTTP ${res.status}`);
-    const json = await res.json();
+    // The body read is inside the retried call: the timeout covers it, so a socket that sent
+    // headers and then went quiet throws here. An HTTP error throws a plain Error, which
+    // fxTransient does not match, so it is reported at once rather than retried.
+    const json = await retry(async () => {
+      const res = await fetchImpl(`${API}/${date}?base=${base}`,
+        { signal: AbortSignal.timeout(FX_TIMEOUT_MS) });
+      if (!res.ok) throw new Error(`FX rate lookup failed for ${date}: HTTP ${res.status}`);
+      return res.json();
+    }, { retryIf: fxTransient, baseMs });
     // ECB publishes nothing at weekends or holidays; the response reports which date's
     // rate was actually served, and that goes into the transaction note.
     out.set(date, { rates: json.rates, rateDate: json.date });

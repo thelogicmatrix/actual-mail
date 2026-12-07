@@ -36,6 +36,12 @@ jobs:
       # test/load/ together, not two suites.
       - run: npm test
 
+      # Runtime dependencies only, high and above. The image is built --omit=dev, so a dev-only
+      # advisory never ships. Fails the job: an advisory nobody is made to read is not checked.
+      - name: npm audit (runtime, high)
+        if: ${{ !cancelled() }}
+        run: npm audit --omit=dev --audit-level=high
+
       # Called directly rather than through `npm run scan`, so the gate cannot be disarmed by
       # editing a package.json script. It exits 1 on any finding and there is deliberately no
       # `continue-on-error`: this repo ships redacted fixtures of real bank mail, and a gate

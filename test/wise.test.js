@@ -133,3 +133,55 @@ test('an HTTP error is NOT retried — a 403 allowlist does not heal in a second
     assert.equal(attempts, 1, 'retrying a 403 only delays the report of a real problem');
   } finally { restore(); }
 });
+
+// A card refund carries its debit's referenceNumber. Hashing the reference alone gave both legs
+// one id, so Actual kept the debit and dropped the refund as already present (2026-09-04 and
+// 2026-11-25). The refund gets its own id; the debit keeps the id it was imported under.
+const CARD_PAIR = {
+  transactions: [
+    { referenceNumber: 'CARD-123', date: '2026-11-25T03:00:00.000Z', type: 'DEBIT',
+      amount: { value: -2.92, currency: 'SGD' }, details: { description: 'Card transaction' } },
+    { referenceNumber: 'CARD-123', date: '2026-11-25T05:00:00.000Z', type: 'CREDIT',
+      amount: { value: 2.92, currency: 'SGD' }, details: { description: 'Card refund' } },
+  ],
+};
+
+test('a card refund sharing its debit reference gets a distinct id', () => {
+  const [debit, refund] = wiseRows(CARD_PAIR, 'wise-sgd');
+  assert.notEqual(debit.id, refund.id);
+});
+
+test('the card debit keeps the id it has always had', () => {
+  const [debit] = wiseRows(CARD_PAIR, 'wise-sgd');
+  const alone = wiseRows({ transactions: [CARD_PAIR.transactions[0]] }, 'wise-sgd')[0];
+  assert.equal(debit.raw_ref, 'CARD-123');
+  assert.equal(debit.id, alone.id);
+});
+
+test('the refund id does not depend on the debit being in the same window', () => {
+  const [, withDebit] = wiseRows(CARD_PAIR, 'wise-sgd');
+  const alone = wiseRows({ transactions: [CARD_PAIR.transactions[1]] }, 'wise-sgd')[0];
+  assert.equal(withDebit.id, alone.id);
+});
+
+test('non-card credits keep their reference unchanged', () => {
+  assert.equal(wiseRows(STATEMENT, 'wise-sgd')[1].raw_ref, 'TRX-2');
+});
+
+// Two partial refunds against one purchase share its reference too (review, 2026-12-07).
+test('two refunds of one purchase get distinct ids, stable across windows', () => {
+  const second = { referenceNumber: 'CARD-123', date: '2026-11-28T01:00:00.000Z', type: 'CREDIT',
+    amount: { value: 1.00, currency: 'SGD' }, details: { description: 'Card refund' } };
+  const all = wiseRows({ transactions: [...CARD_PAIR.transactions, second] }, 'wise-sgd');
+  assert.equal(new Set(all.map((r) => r.id)).size, 3);
+  const later = wiseRows({ transactions: [second] }, 'wise-sgd')[0];
+  assert.equal(all[2].id, later.id);
+});
+
+test('two credits booked at the same instant with different amounts stay distinct', () => {
+  const at = '2026-11-28T01:00:00.000Z';
+  const credit = (v) => ({ referenceNumber: 'CARD-9', date: at, type: 'CREDIT',
+    amount: { value: v, currency: 'SGD' }, details: { description: 'Card refund' } });
+  const [a, b] = wiseRows({ transactions: [credit(1.0), credit(2.5)] }, 'wise-sgd');
+  assert.notEqual(a.id, b.id);
+});

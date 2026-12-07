@@ -15,8 +15,29 @@ export function wiseRows(statement, accountLabel) {
     currency: t.amount.currency,
     payee: t.details?.description ?? '(no description)',
     type: t.amount.value < 0 ? 'transfer_out' : 'transfer_in',
-    rawRef: t.referenceNumber,
+    rawRef: rawRefFor(t),
   }));
+}
+
+// A card refund or reversal carries the SAME referenceNumber as the purchase it undoes, so both
+// legs hashed to one id and Actual kept the debit and dropped the refund as already present
+// (S$22.31 on 2026-09-04, again on 2026-11-25). Only the credit side is renamed: every card
+// debit keeps the id it was imported under. The rule reads the row alone, never its neighbours,
+// because an hourly run can see the refund without the debit and must give it the same id.
+//
+// The credit's own booking timestamp and amount go in too, because two partial refunds of one
+// purchase share the reference as well. Both are the statement entry's own, so they are the same
+// in every window that sees the entry. Two credits equal in both would be indistinguishable to
+// anyone, so they are left to dedupe.
+//
+// Narrow on purpose. Over the archive to 2026-12-07 only CARD- references ever collided, and a
+// card credit that stood alone (one, 2026-09-07) is far outside any window a re-run reaches, so
+// renaming card credits re-imports nothing already in the budget. A manual replay reaching back
+// past 2026-12-07 would import that one credit again under its new id.
+function rawRefFor(t) {
+  const ref = t.referenceNumber;
+  return typeof ref === 'string' && ref.startsWith('CARD-') && t.amount.value > 0
+    ? `${ref}:credit:${new Date(t.date).toISOString()}:${t.amount.value.toFixed(2)}` : ref;
 }
 
 // A network-level failure is a rejection, not a response, so none of the res.ok handling

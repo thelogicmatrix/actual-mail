@@ -43,9 +43,29 @@ for a in "$@"; do [ "$a" = "--entrypoint" ] && {
   # writes nothing, exits 0, and says so ONLY in this line. Without the knob the suite could only
   # ever drive a loader that wrote, which is how a config that silently writes nothing forever
   # stayed green through every check in this file.
+  # FAKE_CRASH is an uncaught throw inside a dependency, in Node's real stderr shape: the file
+  # location FIRST, then the source line and a caret, then the message. For 3.5 days in Dec 2026
+  # run.log recorded only that first line, a path, while the message said invalid-schema.
+  if [ -n "${FAKE_CRASH:-}" ]; then
+    printf '/app/node_modules/@actual-app/api/dist/index.js:4242\n    throw err;\n    ^\n\nError: budget uses a newer database schema\n    at f (/app/x.js:1:1)\n' >&2
+    exit 1
+  fi
+  # FAKE_SCHEMA is the loader refusing a budget a newer client migrated: the drift line comes
+  # first, then the loader's own composed message, which is what both run.log and the alert need.
+  if [ -n "${FAKE_SCHEMA:-}" ]; then
+    printf 'version drift: Actual server is 27.1.0, this image is 26.12.0. Rebuild.\nactual-mail: the budget uses a newer schema than @actual-app/api 26.12.0\n' >&2
+    exit 1
+  fi
+  if [ -n "${FAKE_DRIFT:-}" ]; then
+    printf 'version drift: Actual server is 27.1.0, this image is 26.12.0. Rebuild.\n' >&2
+  else
+    printf 'version ok: 26.12.0\n' >&2
+  fi
   if [ -n "${FAKE_DRY:-}" ]; then
     printf 'dry run: %s row(s) would be written, nothing written\n' "${FAKE_IMPORTED:-2}" >&2
   else
+    # What the real loader prints to stdout for each transaction Actual accepted.
+    [ "${FAKE_IMPORTED:-2}" -gt 0 ] && printf 'WROTE 2026-12-07 id-one\nWROTE 2026-12-07 id-two+id-three\n'
     printf 'imported %s row(s), 0 already present\n' "${FAKE_IMPORTED:-2}" >&2
   fi
   exit "${FAKE_LOAD_RC:-0}"; }
@@ -92,7 +112,13 @@ done
 echo "${FAKE_HTTP:-204}"
 exit 0
 STUB
-chmod +x "$T/bin/docker" "$T/bin/curl" "$T/home/run.sh"
+# FAKE_MV_FAIL makes the archive move fail, the one write between extract and load.
+cat >"$T/bin/mv" <<'STUB'
+#!/bin/bash
+[ -n "${FAKE_MV_FAIL:-}" ] && { echo "mv: cannot move" >&2; exit 1; }
+exec /bin/mv "$@"
+STUB
+chmod +x "$T/bin/docker" "$T/bin/curl" "$T/bin/mv" "$T/home/run.sh"
 export PATH="$T/bin:$PATH" ALERTS="$T/alerts.log" PAYLOADS="$T/payloads.log" PUSHES="$T/pushes.log" DOCKERARGS="$T/dockerargs.log"
 : >"$ALERTS" ; : >"$PAYLOADS" ; : >"$PUSHES" ; : >"$DOCKERARGS"
 
@@ -286,6 +312,180 @@ RC_LOAD=$?
 check "a load failure alerts" "1" "$(wc -l <"$ALERTS")"
 check "and exits with the loader's code" "5" "$RC_LOAD"
 check "and records it in the run log" "1" "$(tail -1 "$T/home/runs/run.log" | grep -c 'load=5')"
+
+run ACTUAL_MAIL_SWEEP=1 FAKE_CRASH=1
+check "a crash records the error message, not the file it was thrown from" "1" \
+      "$(tail -1 "$T/home/runs/run.log" | grep -c 'reason=\[load: Error: budget uses a newer database schema\]')"
+# But a raw exception message is not curated text and can carry budget ids, so the webhook gets
+# its class only (review, 2026-12-07).
+check "and the alert carries the error class, not the raw message" "0" \
+      "$(tail -1 "$PAYLOADS" | grep -c 'newer database schema')"
+check "while still saying where the message is" "1" "$(tail -1 "$PAYLOADS" | grep -c 'Error')"
+rm -f "$T/home"/.last-alert-*
+run ACTUAL_MAIL_SWEEP=1 FAKE_SCHEMA=1
+check "the loader's own message wins over the drift line before it" "1" \
+      "$(tail -1 "$T/home/runs/run.log" | grep -c 'reason=\[load: actual-mail: the budget uses a newer schema')"
+check "and it is sent as written, since the loader composed it" "1" \
+      "$(tail -1 "$PAYLOADS" | grep -c 'newer schema than')"
+
+# --- catch-up after downtime ---------------------------------------------------------------
+# The sweep only reaches back 7 days, so an outage longer than that lost rows for good. The
+# window now reaches back to the last clean run, capped.
+win() { tail -1 "$T/home/runs/run.log" | grep -oE 'window=[0-9]+d'; }
+run ACTUAL_MAIL_SWEEP=0
+check "a clean run stamps .last-clean" "yes" "$([ -f "$T/home/.last-clean" ] && echo yes || echo no)"
+run ACTUAL_MAIL_SWEEP=0
+check "a fresh stamp leaves the hourly window alone" "window=1d" "$(win)"
+touch -d '10 days ago' "$T/home/.last-clean"
+run ACTUAL_MAIL_SWEEP=0 FAKE_LOAD_RC=5
+check "after 10 days without a clean run the window reaches back past it" "window=12d" "$(win)"
+check "and a failed run does not move the stamp" "yes" \
+      "$([ "$(find "$T/home/.last-clean" -mtime +8)" ] && echo yes || echo no)"
+run ACTUAL_MAIL_SWEEP=1
+check "the sweep widens too when the gap is longer than its 7 days" "window=12d" "$(win)"
+check "and the clean run resets the stamp" "window=1d" "$(run ACTUAL_MAIL_SWEEP=0; win)"
+touch -d '100 days ago' "$T/home/.last-clean"
+run ACTUAL_MAIL_SWEEP=0
+check "the widening is capped" "window=45d" "$(win)"
+check "and a capped catch-up says rows may be missing" "1" \
+      "$(tail -1 "$T/home/runs/run.log" | grep -c 'catch-up capped')"
+touch -d '10 days ago' "$T/home/.last-clean"
+run ACTUAL_MAIL_SWEEP=0 ACTUAL_MAIL_WINDOW_DAYS=3
+check "an explicit window from the caller is not widened" "window=3d" "$(win)"
+
+# The stamp only moves when a clean run covered the whole gap. A short manual run, or a sweep that
+# found nothing at all, used to move it and erase the outstanding gap (review, 2026-12-07).
+touch -d '20 days ago' "$T/home/.last-clean"
+run ACTUAL_MAIL_SWEEP=0 ACTUAL_MAIL_WINDOW_DAYS=1
+run ACTUAL_MAIL_SWEEP=1
+check "a short manual run does not erase a longer gap" "window=22d" "$(win)"
+touch -d '20 days ago' "$T/home/.last-clean"
+run ACTUAL_MAIL_SWEEP=1 FAKE_EMPTY=1
+run ACTUAL_MAIL_SWEEP=1
+check "an empty sweep does not advance the stamp" "window=22d" "$(win)"
+touch -d '20 days ago' "$T/home/.last-clean"
+run ACTUAL_MAIL_SWEEP=0 FAKE_EMPTY=1
+run ACTUAL_MAIL_SWEEP=1
+check "a widened hourly run that found nothing does not advance it either" "window=22d" "$(win)"
+touch -d '100 days ago' "$T/home/.last-clean"
+run ACTUAL_MAIL_SWEEP=0
+check "a clean capped catch-up does move on, or every run stays at 45 days" "window=1d" \
+      "$(run ACTUAL_MAIL_SWEEP=0; win)"
+
+# A failed move into the archive used to leave PRODUCED=1, so the loader read the PREVIOUS run's
+# archive, the run exited 0 and the stamp advanced.
+touch -d '10 days ago' "$T/home/.last-clean"
+: >"$ALERTS" ; : >"$PUSHES"
+rm -f "$T/home"/.last-alert-*
+run ACTUAL_MAIL_SWEEP=1 FAKE_MV_FAIL=1 HEARTBEAT_URL="$HB"
+RC_MV=$?
+check "a failed archive move fails the run" "2" "$RC_MV"
+check "and alerts" "1" "$(wc -l <"$ALERTS")"
+check "and beats down" "down" "$(grep -oE 'status=(up|down)' "$PUSHES" | tail -1 | cut -d= -f2)"
+check "and never loads the stale archive" "1" "$(tail -1 "$T/home/runs/run.log" | grep -c 'load=n/a')"
+check "and leaves the stamp alone" "yes" \
+      "$([ "$(find "$T/home/.last-clean" -mtime +8)" ] && echo yes || echo no)"
+touch -d '500 days ago' "$T/home/runs/2020-01-02.jsonl"
+run ACTUAL_MAIL_SWEEP=1 FAKE_MV_FAIL=1
+check "and prunes nothing when nothing was archived" "yes" \
+      "$([ -f "$T/home/runs/2020-01-02.jsonl" ] && echo yes || echo no)"
+rm -f "$T/home/runs/2020-01-02.jsonl"
+run ACTUAL_MAIL_SWEEP=0
+: >"$ALERTS"
+rm -f "$T/home"/.last-alert-* "$T/home"/.fail-window-*
+
+# --- cache ownership ---------------------------------------------------------------------
+# The image runs as uid 1000. Only checkable as root, which is how the host runs it.
+if [ "$(id -u)" = "0" ]; then
+  chown -R 0:0 "$T/home/cache"; : >"$T/home/cache/db.sqlite"
+  run ACTUAL_MAIL_SWEEP=0
+  check "a root-owned cache is handed to the image's uid" "1000" "$(stat -c %u "$T/home/cache")"
+  check "including what is already inside it" "1000" "$(stat -c %u "$T/home/cache/db.sqlite")"
+  # A rollback to the old root image writes root-owned files into a directory that is already
+  # 1000's, so the top-level owner alone is not the test (review, 2026-12-07).
+  : >"$T/home/cache/rolled-back.sqlite"; chown 0:0 "$T/home/cache/rolled-back.sqlite"
+  run ACTUAL_MAIL_SWEEP=0
+  check "a root-owned file inside a handed-over cache is repaired" "1000" \
+        "$(stat -c %u "$T/home/cache/rolled-back.sqlite")"
+  # The image reads mapping.json through a read-only mount as uid 1000.
+  : >"$ALERTS"; rm -f "$T/home"/.last-alert-*
+  chmod 600 "$T/home/mapping.json"
+  run ACTUAL_MAIL_SWEEP=0
+  check "a mapping the image cannot read stops the run with an alert" "1" "$(wc -l <"$ALERTS")"
+  # Group-readable by the image's gid is readable too.
+  chown 0:1000 "$T/home/mapping.json"; chmod 640 "$T/home/mapping.json"
+  : >"$ALERTS"; rm -f "$T/home"/.last-alert-*
+  run ACTUAL_MAIL_SWEEP=0
+  check "a mapping readable through group 1000 is accepted" "0" "$(wc -l <"$ALERTS")"
+  # Owned by 1000, Linux reads the OWNER bits for it and ignores the group's.
+  chown 1000:1000 "$T/home/mapping.json"; chmod 040 "$T/home/mapping.json"
+  : >"$ALERTS"; rm -f "$T/home"/.last-alert-*
+  run ACTUAL_MAIL_SWEEP=0
+  check "a mapping owned by 1000 without owner read is refused" "1" "$(wc -l <"$ALERTS")"
+  chown 0:0 "$T/home/mapping.json"; chmod 644 "$T/home/mapping.json"
+  : >"$ALERTS"; rm -f "$T/home"/.last-alert-*
+  # A manifest that cannot be written is said, not swallowed.
+  rm -rf "$T/home/runs/written"; : >"$T/home/runs/written"
+  run ACTUAL_MAIL_SWEEP=0
+  check "a manifest that cannot be saved alerts" "1" "$(wc -l <"$ALERTS")"
+  check "and says so in the run log" "1" "$(tail -1 "$T/home/runs/run.log" | grep -c 'manifest')"
+  run ACTUAL_MAIL_SWEEP=0
+  check "and a standing failure alerts once an hour at most, not every run" "1" "$(wc -l <"$ALERTS")"
+  rm -f "$T/home/runs/written"
+  : >"$ALERTS"; rm -f "$T/home"/.last-alert-*
+  run ACTUAL_MAIL_SWEEP=0
+fi
+
+# --- retention on runs/ ------------------------------------------------------------------
+touch -d '500 days ago' "$T/home/runs/2020-01-01.jsonl" "$T/home/runs/2020-01-01.partial.jsonl"
+touch -d '30 days ago' "$T/home/runs/2020-06-01.jsonl"
+run ACTUAL_MAIL_SWEEP=0
+check "an hourly run prunes nothing" "yes" "$([ -f "$T/home/runs/2020-01-01.jsonl" ] && echo yes || echo no)"
+run ACTUAL_MAIL_SWEEP=1
+check "the sweep prunes archives past the retention window" "no" \
+      "$(ls "$T/home/runs/" | grep -q '^2020-01-01' && echo yes || echo no)"
+check "and keeps recent ones" "yes" "$([ -f "$T/home/runs/2020-06-01.jsonl" ] && echo yes || echo no)"
+check "and never touches the logs" "yes" "$([ -f "$T/home/runs/run.log" ] && echo yes || echo no)"
+check "and keeps today's archive" "yes" "$([ -f "$T/home/runs/$STAMP.jsonl" ] && echo yes || echo no)"
+
+# --- version drift ------------------------------------------------------------------------
+# The loader still works while the server is ahead, so this is a warning on a clean run. It has
+# to survive the clean-run reset of the alert slots, or it would cost one message every hour.
+: >"$ALERTS" ; : >"$PUSHES"
+rm -f "$T/home"/.last-alert-*
+run ACTUAL_MAIL_SWEEP=0 FAKE_DRIFT=1 HEARTBEAT_URL="$HB"
+check "version drift alerts on an otherwise clean run" "1" "$(wc -l <"$ALERTS")"
+check "and is named in the run log" "1" "$(tail -1 "$T/home/runs/run.log" | grep -c 'reason=\[drift: version drift')"
+check "and the heartbeat stays up, because loads still work" "up" "$(grep -oE 'status=(up|down)' "$PUSHES" | tail -1 | cut -d= -f2)"
+run ACTUAL_MAIL_SWEEP=0 FAKE_DRIFT=1
+check "standing drift is not repeated every hour" "1" "$(wc -l <"$ALERTS")"
+# A quiet hour never reaches the loader, so it has not checked the version and must not forget.
+run ACTUAL_MAIL_SWEEP=0 FAKE_EMPTY=1
+run ACTUAL_MAIL_SWEEP=0 FAKE_DRIFT=1
+check "nor after an hour that never asked the server" "1" "$(wc -l <"$ALERTS")"
+run ACTUAL_MAIL_SWEEP=1 FAKE_DRIFT=1
+check "but the daily sweep repeats it" "2" "$(wc -l <"$ALERTS")"
+run ACTUAL_MAIL_SWEEP=0
+run ACTUAL_MAIL_SWEEP=0 FAKE_DRIFT=1
+check "drift that cleared and came back is news again" "3" "$(wc -l <"$ALERTS")"
+
+# --- what each run wrote, for actual-mail-undo -------------------------------------------
+rm -rf "$T/home/runs/written"
+OUT_TEXT="$(env ACTUAL_MAIL_SWEEP=0 "$T/home/run.sh" 2>/dev/null)"
+check "a run that wrote something saves its manifest" "1" "$(ls "$T/home/runs/written" | wc -l)"
+check "holding exactly the written ids, dated" "2026-12-07 id-one|2026-12-07 id-two+id-three" \
+      "$(cat "$T/home/runs/written/"*.ids | paste -sd'|')"
+check "and the WROTE lines do not leak into the loader's ordinary output" "0" \
+      "$(printf '%s\n' "$OUT_TEXT" | grep -c '^WROTE ')"
+rm -rf "$T/home/runs/written"
+run ACTUAL_MAIL_SWEEP=0 FAKE_IMPORTED=0
+check "a run that wrote nothing saves no manifest" "no" \
+      "$([ -d "$T/home/runs/written" ] && echo yes || echo no)"
+run ACTUAL_MAIL_SWEEP=0 FAKE_LOAD_RC=5
+check "a load that failed partway still saves what it wrote" "1" "$(ls "$T/home/runs/written" | wc -l)"
+rm -rf "$T/home/runs/written"
+rm -f "$T/home"/.last-alert-*; : >"$ALERTS"
+run ACTUAL_MAIL_SWEEP=0
 
 # --- did anything actually get written? -------------------------------------------------
 run ACTUAL_MAIL_SWEEP=1 FAKE_IMPORTED=7
