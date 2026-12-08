@@ -712,10 +712,14 @@ The sweep hands tend the extract's `WISE_BALANCE_CENTS` figure and takes that li
 extract's stderr on every run, so a balance never reaches an alert.
 
 Each load that wrote anything leaves a manifest in `runs/written/<run>.ids`, one
-`<date> <imported_id>` line per transaction Actual accepted. `actual-mail-undo < runs/written/<run>.ids`
-finds those transactions and lists each as `OPEN` (safe to delete by hand) or `CHECK` (reconciled,
-settled, a split, or a transfer whose other leg needs a look). It never deletes. An import id
-cannot prove which run made a transaction, so the list is for you to act on in Actual.
+`<date> <imported_id> <actual_id> [<mirror_id>]` line per transaction Actual accepted. The loader
+reads the touched accounts before and after each write, so the Actual id (and, for a transfer, the
+mirror leg Actual created with it) is proof of which rows this run made. `actual-mail-undo < runs/written/<run>.ids`
+lists each as `DELETE` (this run's row, unchanged and unsettled), `CHECK` (reconciled, settled,
+changed since, a split with a transfer part, or a transfer linked to a row the run did not create)
+or `OPEN` (a line with no Actual id, from a manifest written before 2026-12-08). Add `--apply` to
+delete the `DELETE` rows and sync. A row a later run re-imports gets a new Actual id, so an old
+manifest can never delete it. `OPEN` and `CHECK` rows are never deleted from here.
 
 The sweep deletes `runs/*.jsonl` archives and `runs/written/*.ids` manifests older than 400 days.
 The logs are kept.

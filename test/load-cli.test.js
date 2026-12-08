@@ -145,9 +145,29 @@ export const getPayees = async () => [
 // Seeded with what the budget already holds, so a test can drive the relink path: a pair whose
 // counterpart is already a transaction. STUB_DELETES records every deletion, which is how the
 // dry-run test proves a rehearsal deletes nothing.
+// STUB_READBACK=1 makes reads reflect writes, as Actual's local budget does, with a mirror leg in
+// the target account for a transfer payee. Off by default, so a write is invisible to the read-back
+// and the WROTE line stays list-only, which is what the older assertions here describe.
+const written = {};
+let seq = 0;
+const xferAccount = { 'xfer-a': '00000000-0000-0000-0000-00000000000a', 'xfer-b': '00000000-0000-0000-0000-00000000000b' };
 export const getTransactions = async (accountId) =>
-  JSON.parse(process.env.STUB_EXISTING || '{}')[accountId] || [];
-export const addTransactions = async (id, txns) => txns.map((t) => t.imported_id);
+  [...(JSON.parse(process.env.STUB_EXISTING || '{}')[accountId] || []), ...(written[accountId] || [])];
+export const addTransactions = async (id, txns) => {
+  if (process.env.STUB_READBACK === '1') {
+    for (const t of txns) {
+      const row = { ...t, id: 'stub-' + (++seq) };
+      (written[id] ??= []).push(row);
+      const target = xferAccount[t.payee];
+      if (target) {
+        const m = { id: 'stub-' + (++seq), date: t.date, amount: -t.amount, transfer_id: row.id };
+        row.transfer_id = m.id;
+        (written[target] ??= []).push(m);
+      }
+    }
+  }
+  return txns.map((t) => t.imported_id);
+};
 export const updateTransaction = async (id, fields) => {
   if (process.env.STUB_UPDATES) {
     const { appendFileSync } = await import('node:fs');
@@ -803,4 +823,21 @@ test('a mapping that is not JSON: a fixed line on stderr, the parser detail on s
   assert.equal(r.status, 1);
   assert.equal(r.stderr.trim(), 'actual-mail: mapping.json is not valid JSON, the detail is on stdout');
   assert.match(r.stdout, /not valid JSON/);
+});
+
+// #10: each WROTE line carries the Actual id the write created, and a pot move the id of the
+// mirror leg Actual made in the pot, read back from the budget around the write.
+const MAPPING_POT = join(TMP, 'mapping-pot.json');
+writeFileSync(MAPPING_POT, JSON.stringify({
+  '0000': '00000000-0000-0000-0000-00000000000a',
+  'pot:Holiday Pot': '00000000-0000-0000-0000-00000000000b',
+}));
+test('WROTE lines carry the Actual id of each written row and the mirror of a pot move', () => {
+  const r = run([ROW, { ...ROW, id: 'r2', type: 'pot_transfer', payee: 'Holiday Pot', raw_ref: '<c@d>' }], {
+    ACTUAL_MAIL_MAPPING: MAPPING_POT, ACTUAL_MAIL_RECONCILED_THROUGH: '2026-07-01',
+    ACTUAL_MAIL_DRY_RUN: '0', STUB_READBACK: '1',
+  }, { stub: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^WROTE 2026-07-28 row-1 stub-\d+$/m);
+  assert.match(r.stdout, /^WROTE 2026-07-28 r2 stub-(\d+) stub-\d+$/m);
 });

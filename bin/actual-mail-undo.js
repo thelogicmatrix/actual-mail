@@ -2,35 +2,35 @@
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as api from '@actual-app/api';
-import { parseManifest, matchUndo, undoWindow } from '../src/load/undo.js';
+import { parseManifest, matchUndo, undoWindow, planApply } from '../src/load/undo.js';
 
-const USAGE = `actual-mail-undo - list what one loader run wrote, to remove it by hand
+const USAGE = `actual-mail-undo - remove what one loader run wrote
 
-Usage: actual-mail-undo < runs/written/<run>.ids
+Usage: actual-mail-undo [--apply] < runs/written/<run>.ids
 
-Reads a manifest run.sh saved for one loader run (one "<date> <imported_id>" line per
-transaction written), finds those transactions in the budget and lists each on stdout:
-  OPEN   not reconciled, past ACTUAL_MAIL_RECONCILED_THROUGH, and any transfer's other leg too
-  CHECK  reconciled, on or before the floor, a split, or a transfer whose other leg is settled
-         or was not found. Deleting one leg of a transfer in Actual deletes both.
+Reads a manifest run.sh saved for one loader run, finds those transactions in the budget and
+lists each on stdout:
+  DELETE  the row this run created, by its Actual id, still as written and unsettled. With a
+          transfer, the other leg is the one Actual created with it in the same write.
+  CHECK   kept: reconciled, on or before ACTUAL_MAIL_RECONCILED_THROUGH, its imported id changed,
+          a split with a transfer part, or a transfer linked to a row this run did not create.
+  OPEN    a line with no Actual id (manifests before 2026-12-08, or a write the loader could
+          not pin down). Matched by imported_id only, so it is never deleted from here. Delete
+          it in Actual if it is right.
 
-It never deletes. Review it, then delete in Actual. Deleting from here was built and then
-withdrawn: an imported_id cannot prove WHICH run made a transaction (a later run re-imports the
-same id after a deletion, and Actual can merge a transfer's mirror with an earlier import), so a
-manifest is evidence for a person, not a licence for a script.
+--apply deletes the DELETE rows, then syncs. One leg of each transfer is deleted and Actual
+removes the other. The Actual id is what makes this safe where an imported_id is not: a later
+run that re-imports the same row gives it a new id, so re-applying an old manifest finds nothing.
 
-Not listed: a stale leg the run deleted to relink a transfer. A later run re-imports deleted rows
-if they are still inside its window, so raise ACTUAL_MAIL_RECONCILED_THROUGH past them first if
-they should stay out.
+Not covered: a stale leg the run deleted to relink a transfer, and a hand entry it adopted (the
+entry is yours, so it is never deleted). A later run re-imports deleted rows still inside its
+window, so raise ACTUAL_MAIL_RECONCILED_THROUGH past them first if they should stay out.
 
 Same environment as actual-mail-load: ACTUAL_SERVER_URL, ACTUAL_PASSWORD, ACTUAL_SYNC_ID,
 ACTUAL_BUDGET_PASSWORD, ACTUAL_MAIL_MAPPING, ACTUAL_DATA_DIR, ACTUAL_MAIL_RECONCILED_THROUGH.
 `;
 if (process.argv.includes('--help')) { process.stdout.write(USAGE); process.exit(0); }
-if (process.argv.includes('--apply')) {
-  console.error('actual-mail: --apply was withdrawn. This command only lists; delete in Actual. See --help.');
-  process.exit(1);
-}
+const apply = process.argv.includes('--apply');
 
 // Values on stdout only, as in the loader: stderr can end up in an alert body.
 const local = (line) => writeFileSync(1, `${line}\n`);
@@ -57,19 +57,38 @@ const dataDir = process.env.ACTUAL_DATA_DIR
 mkdirSync(dataDir, { recursive: true });
 await api.init({ dataDir, serverURL: process.env.ACTUAL_SERVER_URL, password: process.env.ACTUAL_PASSWORD });
 
+let failed = false;
 try {
   await api.downloadBudget(process.env.ACTUAL_SYNC_ID, { password: process.env.ACTUAL_BUDGET_PASSWORD });
   const txns = new Map();
   for (const accountId of accounts) {
     for (const t of await api.getTransactions(accountId, window[0], window[1])) txns.set(t.id, t);
   }
-  const { remove, kept } = matchUndo(entries, [...txns.values()], { floor });
+  const all = [...txns.values()];
+  const plan = planApply(entries, all, { floor });
+  // Lines with no Actual id keep the old imported_id listing, for a person to act on.
+  const { remove: open, kept: unsure } = matchUndo(entries.filter((e) => !e.txnId), all, { floor });
   const show = (t) => `${t.date} ${String(t.amount).padStart(9)}  ${t.account}  ${t.payee_name ?? t.payee ?? ''}  ${t.id}`;
-  for (const t of remove) local(`OPEN   ${show(t)}`);
-  for (const { t, why } of kept) local(`CHECK  ${show(t)}  (${why})`);
-  const missing = entries.length - remove.length - kept.length;
-  console.error(`${entries.length} written: ${remove.length} open, ${kept.length} to check, `
-    + `${missing} no longer in the budget. Nothing was deleted.`);
+  let deleted = 0;
+  for (const t of plan.remove) {
+    if (apply) {
+      await api.deleteTransaction(t.id);
+      deleted += 1;
+      local(`DELETED ${show(t)}`);
+    } else local(`DELETE  ${show(t)}`);
+  }
+  for (const { t, why } of [...plan.kept, ...unsure]) local(`CHECK   ${show(t)}  (${why})`);
+  for (const t of open) local(`OPEN    ${show(t)}  (no Actual id recorded, delete by hand if right)`);
+  // Sync before claiming anything, as the loader does: shutdown's own sync swallows its errors, so
+  // a deletion that never reached the server would otherwise be reported as done.
+  if (deleted) await api.sync();
+  console.error(`${entries.length} written: ${apply ? `${deleted} deleted` : `${plan.remove.length} to delete`}, `
+    + `${plan.kept.length + unsure.length} to check, ${open.length} open by hand, `
+    + `${plan.gone} no longer in the budget.${apply ? '' : ' Nothing was deleted (pass --apply).'}`);
+} catch (e) {
+  failed = true;
+  console.error(`actual-mail: ${e.message}${apply ? ' Some deletions may have applied: run again without --apply to see what is left.' : ''}`);
 } finally {
   await api.shutdown();
 }
+if (failed) process.exit(1);

@@ -6,6 +6,7 @@ import * as api from '@actual-app/api';
 import { loadRows, sgDay, inScope, fxDatesFor, splitUntracked, NO_INBOUND_ALERT, UNTRACKED } from '../src/load/load.js';
 import { fetchRates, makeRateLookup, DEFAULT_MARKUP } from '../src/load/fx.js';
 import { ADJUST_PAYEE } from '../src/load/adopt.js';
+import { recordWrite } from '../src/load/undo.js';
 import { readMapping, missingCredential, prepareSession, initOptions, downloadOptions,
   isSchemaTooNew, schemaRefusal } from '../src/session.js';
 
@@ -385,14 +386,19 @@ try {
   const onAdopt = ({ txn, hand, accountId }) =>
     local(`${dryRun ? 'WOULD ADOPT' : 'ADOPTED'} ${txn.date} ${txn.amount} ${accountId} ${hand.id}`);
 
-  // Records every transaction this run actually wrote, as `WROTE <date> <imported_id>` on stdout,
-  // after Actual accepted it. run.sh saves those lines as this run's manifest, the only safe input
-  // to actual-mail-undo: the archive also holds rows earlier runs wrote. An imported_id is a hash,
-  // not budget data. Every other method is the real api, so the write path is unchanged.
+  // Records every transaction this run actually wrote, as `WROTE <date> <imported_id> [<txn>
+  // [<mirror>]]` on stdout, after Actual accepted it. run.sh saves those lines as this run's
+  // manifest, the only safe input to actual-mail-undo: the archive also holds rows earlier runs
+  // wrote. The Actual ids come from reading the touched accounts before and after the write
+  // (recordWrite, #10), and are what lets `actual-mail-undo --apply` delete this run's rows and no
+  // others. An imported_id is a hash and an Actual id a uuid, neither is budget data. Every other
+  // method is the real api, so the write path is unchanged.
+  const accountByXfer = new Map([...xferByAccount].map(([account, payee]) => [payee, account]));
   const recorder = { ...api,
     addTransactions: async (accountId, txns, opts) => {
-      const result = await api.addTransactions(accountId, txns, opts);
-      for (const t of txns) if (t.imported_id) local(`WROTE ${t.date} ${t.imported_id}`);
+      const { result, lines } = await recordWrite(api, accountId, txns, opts,
+        { accountForPayee: (p) => accountByXfer.get(p) ?? null });
+      for (const l of lines) local(['WROTE', l.date, l.id, l.txnId, l.mirrorId].filter(Boolean).join(' '));
       return result;
     } };
 

@@ -7,6 +7,7 @@ harvest-out/
 # budget built from the user's real rows sitting at the repo root, one `git add -A` from
 # being committed. Cheaper to ignore it than to rely on the cleanup.
 .scratch-cache/
+.scratch-undo-cache/
 # ACTUAL_MAIL_MAPPING lets the operator point at any filename, and that file holds every
 # account's last four digits and every pot name. Pinned to the exact name `mapping.json`, a
 # deploy directory that called it `accounts.json` was not ignored by anything here. Widened to
