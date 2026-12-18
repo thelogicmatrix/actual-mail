@@ -6,6 +6,7 @@ import * as api from '@actual-app/api';
 import { loadRows, sgDay, inScope, fxDatesFor, splitUntracked, NO_INBOUND_ALERT, UNTRACKED } from '../src/load/load.js';
 import { fetchRates, makeRateLookup, DEFAULT_MARKUP } from '../src/load/fx.js';
 import { ADJUST_PAYEE } from '../src/load/adopt.js';
+import { flushSink, holdSink, rowsToSend } from '../src/sink.js';
 import { readMapping, missingCredential, prepareSession, initOptions, downloadOptions,
   isSchemaTooNew, schemaRefusal } from '../src/session.js';
 
@@ -21,6 +22,8 @@ Reads one JSON object per line on stdin. Every setting comes from the environmen
   ACTUAL_MAIL_RECONCILED_THROUGH  YYYY-MM-DD  rows on or before this are skipped (required)
   ACTUAL_MAIL_DRY_RUN=1                       report what would be written, write nothing
   BASE_CURRENCY, FX_MARKUP                    see the README
+  SINK_URL, SINK_TOKEN, SINK_ACCESS_ID, SINK_ACCESS_SECRET
+                                              optional: post the rows written to a JSON feed
 
 Exit 0 on success or on empty stdin, 1 on any refusal.
 `;
@@ -316,6 +319,10 @@ const { dataDir, client, server } = await prepareSession(process.env, { dataDir:
 
 await api.init(initOptions(process.env, dataDir));
 
+// Every transaction Actual accepted this run, filled by the recorder and by live adoptions below.
+// A dry run never goes through the recorder, so this stays empty.
+const written = [];
+
 try {
   try {
     await api.downloadBudget(process.env.ACTUAL_SYNC_ID, downloadOptions(process.env));
@@ -382,8 +389,12 @@ try {
   // reason a delete is: an amount and a transaction id are budget data. No WROTE line follows it,
   // deliberately: the manifest feeds actual-mail-undo, and undoing an adoption by deleting the
   // row would delete the human's own entry.
-  const onAdopt = ({ txn, hand, accountId }) =>
+  // A live adoption has stamped the bank row onto the budget, so it joins `written` for the sink:
+  // the money is the same bank movement whether it arrived as a new row or claimed a hand entry.
+  const onAdopt = ({ txn, hand, accountId }) => {
     local(`${dryRun ? 'WOULD ADOPT' : 'ADOPTED'} ${txn.date} ${txn.amount} ${accountId} ${hand.id}`);
+    if (!dryRun) written.push(txn);
+  };
 
   // Records every transaction this run actually wrote, as `WROTE <date> <imported_id>` on stdout,
   // after Actual accepted it. run.sh saves those lines as this run's manifest, the only safe input
@@ -393,6 +404,7 @@ try {
     addTransactions: async (accountId, txns, opts) => {
       const result = await api.addTransactions(accountId, txns, opts);
       for (const t of txns) if (t.imported_id) local(`WROTE ${t.date} ${t.imported_id}`);
+      written.push(...txns);
       return result;
     } };
 
@@ -454,6 +466,30 @@ try {
   console.error(dryRun
     ? `dry run: ${imported} row(s) would be written${tail}, nothing written`
     : `imported ${imported} row(s)${tail}`);
+} catch (err) {
+  // A load can fail after Actual accepted part of it: one account written before the next threw,
+  // or every write done and the final sync refused. The next run's dedupe will call those rows
+  // already present and never hand them back, so they are queued for the sink here, without a
+  // request and without a log line, and the next run that loads cleanly delivers them. Then the
+  // same error goes on, so the exit code and the logs are the load failure's alone.
+  if (!dryRun && process.env.SINK_URL) {
+    try {
+      holdSink(rowsToSend(rows, written, mapping), { dir: dataDir, url: process.env.SINK_URL });
+    } catch { /* the load's own error is the one to report */ }
+  }
+  throw err;
 } finally {
   await api.shutdown();
+}
+
+// After the finally, so it runs only when the load succeeded and synced, and only on a live run
+// with the sink configured. It runs even when nothing new was written, because that is when a
+// batch an earlier run failed to deliver, or a failed load queued above, gets its retry. It never throws and leaves the exit code
+// alone: the budget already holds these rows, and a feed that is down must not turn a good import
+// into an alert.
+if (!dryRun && process.env.SINK_URL) {
+  await flushSink(rowsToSend(rows, written, mapping), {
+    dir: dataDir, url: process.env.SINK_URL, token: process.env.SINK_TOKEN,
+    accessId: process.env.SINK_ACCESS_ID, accessSecret: process.env.SINK_ACCESS_SECRET,
+  });
 }

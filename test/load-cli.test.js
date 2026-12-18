@@ -10,8 +10,9 @@
 // is an env-controlled `import()` in a tool that writes to a real budget.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -147,7 +148,12 @@ export const getPayees = async () => [
 // dry-run test proves a rehearsal deletes nothing.
 export const getTransactions = async (accountId) =>
   JSON.parse(process.env.STUB_EXISTING || '{}')[accountId] || [];
-export const addTransactions = async (id, txns) => txns.map((t) => t.imported_id);
+// STUB_ADD_FAIL names one account whose write throws, so a run can fail after an earlier
+// account's rows were already accepted.
+export const addTransactions = async (id, txns) => {
+  if (process.env.STUB_ADD_FAIL === id) throw new Error('stub: write rejected');
+  return txns.map((t) => t.imported_id);
+};
 export const updateTransaction = async (id, fields) => {
   if (process.env.STUB_UPDATES) {
     const { appendFileSync } = await import('node:fs');
@@ -183,17 +189,19 @@ register(${JSON.stringify(pathToFileURL(RESOLVE).href)});
 
 // Base env is built by deletion, not by spreading process.env wholesale: a BASE_CURRENCY or an
 // FX_MARKUP exported in the shell running `npm test` would otherwise change what these assert.
-function run(lines, env = {}, { stub = false } = {}) {
+function run(lines, env = {}, { stub = false } = {}, spawnImpl = spawnSync) {
   const base = { ...process.env };
   for (const k of Object.keys(base)) {
-    if (k.startsWith('ACTUAL_') || k === 'FX_MARKUP' || k === 'BASE_CURRENCY' || k === 'STUB_SYNC_FAIL') {
+    // SINK_ too: a SINK_URL exported in the shell would have every real-run test post to it.
+    if (k.startsWith('ACTUAL_') || k.startsWith('SINK_') || k === 'FX_MARKUP' || k === 'BASE_CURRENCY'
+      || k === 'STUB_SYNC_FAIL') {
       delete base[k];
     }
   }
   const input = lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n');
   // A file:// URL, not the bare path: --import goes through the ESM loader, which reads
   // `C:\...` as protocol "c:".
-  return spawnSync(process.execPath, [...(stub ? ['--import', pathToFileURL(HOOKS).href] : []), BIN], {
+  return spawnImpl(process.execPath, [...(stub ? ['--import', pathToFileURL(HOOKS).href] : []), BIN], {
     input,
     encoding: 'utf8',
     timeout: 30000,
@@ -803,4 +811,241 @@ test('a mapping that is not JSON: a fixed line on stderr, the parser detail on s
   assert.equal(r.status, 1);
   assert.equal(r.stderr.trim(), 'actual-mail: mapping.json is not valid JSON, the detail is on stdout');
   assert.match(r.stdout, /not valid JSON/);
+});
+
+// --- the travel feed sink --------------------------------------------------------------------
+// spawnSync blocks this process's event loop, so a sink served from here could never answer it.
+// Same arguments and result shape as spawnSync, asynchronously.
+function spawnAsync(cmd, args, { input, encoding, ...opts }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, opts);
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding(encoding).on('data', (d) => { stdout += d; });
+    child.stderr.setEncoding(encoding).on('data', (d) => { stderr += d; });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+    child.stdin.end(input);
+  });
+}
+
+async function sinkServer(status) {
+  const requests = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => { body += d; });
+    req.on('end', () => {
+      requests.push({ method: req.method, url: req.url, headers: req.headers, body: JSON.parse(body) });
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(status === 200 ? { added: 0, merged: 0, offered: 0, ignored: 0 } : {}));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { url: `http://127.0.0.1:${server.address().port}/api/feed/sample`, requests,
+    close: () => new Promise((resolve) => server.close(resolve)) };
+}
+
+const ROW2 = { ...ROW, id: 'row-2', account: 'card', amount: '-8.30', payee: 'TEST SHOP SG',
+  raw_ref: '<c@d>' };
+const SINK_ENV = { ACTUAL_MAIL_DRY_RUN: '', ACTUAL_MAIL_RECONCILED_THROUGH: '2020-01-01',
+  SINK_TOKEN: 'tok-sample', SINK_ACCESS_ID: 'id-sample', SINK_ACCESS_SECRET: 'sec-sample' };
+// Each test gets its own data directory unless it passes one, because the sink's pending file
+// lives there and a batch one test failed to deliver would otherwise ride along into the next.
+const runSink = (lines, env) => run(lines, {
+  ...SINK_ENV, ACTUAL_DATA_DIR: mkdtempSync(join(TMP, 'sink-cache-')), ...env,
+}, { stub: true }, spawnAsync);
+
+test('without SINK_URL a real run says nothing about a sink', () => {
+  const r = run([ROW, ROW2], { ACTUAL_MAIL_DRY_RUN: '', ACTUAL_MAIL_RECONCILED_THROUGH: '2020-01-01' },
+    { stub: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stderr, /sink/);
+});
+
+test('the rows a real run wrote go to the sink in one POST, with both credentials', async () => {
+  const sink = await sinkServer(200);
+  try {
+    const r = await runSink([ROW, ROW2], { SINK_URL: sink.url });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /^imported 2 row/m);
+    assert.match(r.stderr, /^sink sent 2 row\(s\)$/m);
+    assert.equal(sink.requests.length, 1);
+    const [req] = sink.requests;
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/api/feed/sample');
+    assert.equal(req.headers.authorization, 'Bearer tok-sample');
+    assert.equal(req.headers['cf-access-client-id'], 'id-sample');
+    assert.equal(req.headers['cf-access-client-secret'], 'sec-sample');
+    assert.deepEqual(req.body.rows.map((x) => [x.rowId, x.amount, x.kind]),
+      [['row-1', 318, 'debit'], ['row-2', 830, 'debit']]);
+    assert.doesNotMatch(r.stdout + r.stderr, /tok-sample|sec-sample/);
+  } finally { await sink.close(); }
+});
+
+test('a sink answering 500 is logged by status and the run still exits 0', async () => {
+  const sink = await sinkServer(500);
+  try {
+    const r = await runSink([ROW, ROW2], { SINK_URL: sink.url });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /^imported 2 row/m);
+    assert.match(r.stderr, /^sink failed 500$/m);
+    // stderr is the alert body, so no payee or amount rides out on the failure line.
+    assert.doesNotMatch(r.stderr, /TEST MERCHANT|TEST SHOP|3\.18|8\.30/);
+  } finally { await sink.close(); }
+});
+
+test('an unreachable sink is "sink failed network" and the run still exits 0', async () => {
+  const r = await runSink([ROW], { SINK_URL: 'http://127.0.0.1:1/api/feed/sample' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /^sink failed network$/m);
+});
+
+test('an own-account transfer the run booked is not sent', async () => {
+  const sink = await sinkServer(200);
+  try {
+    const pair = RELINK_ROWS.map((x) => ({ ...x, id: `${x.id}-sink` }));
+    const r = await runSink([ROW, ...pair], { SINK_URL: sink.url });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /1 transfer\(s\)/);
+    assert.deepEqual(sink.requests.flatMap((q) => q.body.rows.map((x) => x.rowId)), ['row-1']);
+  } finally { await sink.close(); }
+});
+
+test('a dry run sends nothing to the sink', async () => {
+  const sink = await sinkServer(200);
+  try {
+    const r = await runSink([ROW, ROW2], { SINK_URL: sink.url, ACTUAL_MAIL_DRY_RUN: '1' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(sink.requests.length, 0);
+  } finally { await sink.close(); }
+});
+
+test('an adopted row is sent too, by its bank row id', async () => {
+  const sink = await sinkServer(200);
+  try {
+    const r = await runSink([ROW], { SINK_URL: sink.url, STUB_EXISTING: HAND_EXISTING,
+      ACTUAL_MAIL_RECONCILED_THROUGH: '2026-07-01' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /1 adopted/);
+    assert.deepEqual(sink.requests.flatMap((q) => q.body.rows.map((x) => x.rowId)), ['row-1']);
+  } finally { await sink.close(); }
+});
+
+test('a batch the sink refused is retried by the next run, even one that writes nothing', async () => {
+  const cache = mkdtempSync(join(TMP, 'sink-cache-'));
+  const down = await sinkServer(500);
+  try {
+    const r = await runSink([ROW, ROW2], { SINK_URL: down.url, ACTUAL_DATA_DIR: cache });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /^sink failed 500$/m);
+  } finally { await down.close(); }
+
+  // The same rows again, now already in the budget, so this run writes nothing new.
+  const present = JSON.stringify({
+    '00000000-0000-0000-0000-00000000000a': [{ id: 't1', imported_id: 'row-1', amount: -318, date: '2026-07-28' }],
+    '00000000-0000-0000-0000-00000000000b': [{ id: 't2', imported_id: 'row-2', amount: -830, date: '2026-07-28' }],
+  });
+  const up = await sinkServer(200);
+  try {
+    const r = await runSink([ROW, ROW2], { SINK_URL: up.url, ACTUAL_DATA_DIR: cache, STUB_EXISTING: present });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /^imported 0 row/m);
+    assert.deepEqual(up.requests.flatMap((q) => q.body.rows.map((x) => x.rowId)), ['row-1', 'row-2']);
+    assert.deepEqual(pendingNames(cache), [], 'delivered rows leave no pending file');
+  } finally { await up.close(); }
+});
+
+const pendingNames = (dir) => readdirSync(dir).filter((n) => n.startsWith('sink-pending-'));
+
+test('a null in the pending file cannot fail a run whose import succeeded', async () => {
+  const cache = mkdtempSync(join(TMP, 'sink-cache-'));
+  writeFileSync(join(cache, 'sink-pending-0-0.json'), '[null]');
+  const sink = await sinkServer(200);
+  try {
+    const r = await runSink([ROW], { SINK_URL: sink.url, ACTUAL_DATA_DIR: cache });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /^sink pending dropped 1 malformed row\(s\)$/m);
+    assert.deepEqual(sink.requests.flatMap((q) => q.body.rows.map((x) => x.rowId)), ['row-1']);
+  } finally { await sink.close(); }
+});
+
+test('an unreadable pending file skips the sink, keeps the file and still exits 0', async () => {
+  const cache = mkdtempSync(join(TMP, 'sink-cache-'));
+  const bad = join(cache, 'sink-pending-0-0.json');
+  writeFileSync(bad, '[{"id":"row-old"');
+  const sink = await sinkServer(200);
+  try {
+    const r = await runSink([ROW], { SINK_URL: sink.url, ACTUAL_DATA_DIR: cache });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /^sink pending unreadable$/m);
+    assert.equal(sink.requests.length, 0);
+    assert.equal(readFileSync(bad, 'utf8'), '[{"id":"row-old"');
+    assert.equal(pendingNames(cache).length, 2, 'this run\'s row is held in a file of its own');
+  } finally { await sink.close(); }
+});
+
+// --- a load that fails part way ----------------------------------------------------------------
+// Actual can accept one account's rows and then fail on the next account, or fail the final
+// sync. The run still fails loudly, but the rows Actual accepted are queued for the sink, because
+// the next run's dedupe sees them as already present and never hands them back.
+
+const pendingIdsIn = (dir) => pendingNames(dir)
+  .flatMap((n) => JSON.parse(readFileSync(join(dir, n), 'utf8')).map((x) => x.id));
+const PRESENT_1 = JSON.stringify({
+  '00000000-0000-0000-0000-00000000000a': [{ id: 't1', imported_id: 'row-1', amount: -318, date: '2026-07-28' }],
+});
+const PRESENT_BOTH = JSON.stringify({
+  '00000000-0000-0000-0000-00000000000a': [{ id: 't1', imported_id: 'row-1', amount: -318, date: '2026-07-28' }],
+  '00000000-0000-0000-0000-00000000000b': [{ id: 't2', imported_id: 'row-2', amount: -830, date: '2026-07-28' }],
+});
+
+test('a second account that fails keeps the first account\'s rows for the next run, which has nothing new', async () => {
+  const cache = mkdtempSync(join(TMP, 'sink-cache-'));
+  const sink = await sinkServer(200);
+  try {
+    // row-1 lands in account a, then account b's write throws.
+    const r = await runSink([ROW, ROW2], { SINK_URL: sink.url, ACTUAL_DATA_DIR: cache,
+      STUB_ADD_FAIL: '00000000-0000-0000-0000-00000000000b' });
+    assert.equal(r.status, 1, 'the load failure still fails the run');
+    assert.match(r.stderr, /stub: write rejected/);
+    assert.doesNotMatch(r.stderr, /^imported \d+ row/m);
+    assert.doesNotMatch(r.stderr, /^sink /m, 'the failure path adds no log line');
+    assert.equal(sink.requests.length, 0, 'nothing is sent before a successful sync');
+    assert.deepEqual(pendingIdsIn(cache), ['row-1'], 'only the accepted row is queued');
+
+    // The retry: row-1 is in the budget now, account b is fixed but its row is not in this
+    // window, so the run writes nothing new.
+    const again = await runSink([ROW], { SINK_URL: sink.url, ACTUAL_DATA_DIR: cache, STUB_EXISTING: PRESENT_1 });
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(again.stderr, /^imported 0 row/m);
+    assert.deepEqual(sink.requests.flatMap((q) => q.body.rows.map((x) => x.rowId)), ['row-1']);
+    assert.deepEqual(pendingNames(cache), []);
+  } finally { await sink.close(); }
+});
+
+test('a final sync that fails keeps the written rows for the next run, which has nothing new', async () => {
+  const cache = mkdtempSync(join(TMP, 'sink-cache-'));
+  const sink = await sinkServer(200);
+  try {
+    const r = await runSink([ROW, ROW2], { SINK_URL: sink.url, ACTUAL_DATA_DIR: cache, STUB_SYNC_FAIL: '1' });
+    assert.equal(r.status, 1, 'the sync failure still fails the run');
+    assert.match(r.stderr, /stub: sync rejected/);
+    assert.doesNotMatch(r.stderr, /^sink /m);
+    assert.equal(sink.requests.length, 0);
+    assert.deepEqual(pendingIdsIn(cache), ['row-1', 'row-2']);
+
+    const again = await runSink([ROW, ROW2], { SINK_URL: sink.url, ACTUAL_DATA_DIR: cache,
+      STUB_EXISTING: PRESENT_BOTH });
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(again.stderr, /^imported 0 row/m);
+    assert.deepEqual(sink.requests.flatMap((q) => q.body.rows.map((x) => x.rowId)), ['row-1', 'row-2']);
+    assert.deepEqual(pendingNames(cache), []);
+  } finally { await sink.close(); }
+});
+
+test('a failed load with the sink off queues nothing', async () => {
+  const cache = mkdtempSync(join(TMP, 'sink-cache-'));
+  const r = await runSink([ROW, ROW2], { ACTUAL_DATA_DIR: cache, STUB_SYNC_FAIL: '1' });
+  assert.equal(r.status, 1);
+  assert.deepEqual(pendingNames(cache), []);
 });
