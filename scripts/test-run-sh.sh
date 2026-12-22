@@ -128,6 +128,9 @@ printf '%s row(s), 0 ignored\n' "${FAKE_ROWS:-9}" >&2
 # names it by uid, and does NOT change the exit code.
 # Space-separated for more than one.
 for u in ${FAKE_UNREADY:-}; do printf 'UNREADY uid=%s no Message-ID yet\n' "$u" >&2; done
+# FAKE_FLOOD=<start of a line> prints that line 800 times with a different long number on the end,
+# about 190 KB: more than a pipe and one grep read hold between them.
+[ -z "${FAKE_FLOOD:-}" ] || for i in $(seq 1 800); do printf '%s%0230d\n' "$FAKE_FLOOD" "$i"; done >&2
 # FAKE_UNPARSED=0 drops both of the next two lines. A source outage on its own is the shape the
 # real 2026-08-05 10:15 failure had — a count line, SOURCE FAILED, and no parser complaint
 # anywhere — and without this knob every stub failure also looked like a bank redesign, which is
@@ -293,6 +296,15 @@ check "the first stuck message alerts on its third run" "1" "$(wc -l <"$ALERTS")
 run ACTUAL_MAIL_SWEEP=0 FAKE_UNREADY=6262
 check "and a second one due the very next run alerts too" "2" "$(wc -l <"$ALERTS")"
 check "with neither uid in what was sent" "0" "$(grep -cE '5151|6262' "$PAYLOADS")"
+
+# The counter of a message still stuck was sometimes deleted. The uids were piped into `grep -q`, which
+# stops at the first match, so the writer could die on SIGPIPE, and pipefail made that read as no match.
+# Two uids lose that race only now and then. This many lose it every time.
+rm -f "$T/home"/.last-alert-* "$T/home"/.unready-*
+run ACTUAL_MAIL_SWEEP=0 FAKE_UNREADY=5151
+run ACTUAL_MAIL_SWEEP=0 FAKE_UNREADY=5151 FAKE_FLOOD='UNREADY uid=9'
+check "a long list of stuck messages does not reset the first one's count" "2" \
+      "$(cat "$T/home/.unready-5151")"
 rm -f "$T/home"/.unready-* "$T/home/runs/unparsed.log"
 
 # The budget spends on DELIVERY, not on the attempt. It used to stamp the slot before the curl, so
@@ -379,6 +391,14 @@ quiet wise
 quiet trust-sg
 quiet wise
 check "alternating sources never add up to one source's outage" "0" "$(wc -l <"$ALERTS")"
+
+# The same lost match here gave a source that was still failing an extra clean run (`101`).
+rm -f "$T/home"/.last-alert-* "$T/home"/.fail-window-*
+quiet trust-sg
+run ACTUAL_MAIL_SWEEP=0 FAKE_EXTRACT_RC=1 FAKE_UNPARSED=0 FAKE_SOURCE_FAILED=trust-sg \
+    FAKE_FLOOD='SOURCE FAILED z'
+check "a long list of failed sources does not credit the first one with a clean run" "11" \
+      "$(cat "$T/home/.fail-window-trust-sg")"
 
 # The gate is for the fault that fixes itself. A bank changing its email format does not, and
 # delaying it three hours is the opposite of the point.

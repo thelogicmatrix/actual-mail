@@ -341,10 +341,12 @@ streak_gate() {   # streak_gate <errfile>
 
   # A source that came back this run records a clean run in its own window. It is not exempt just
   # because some OTHER source failed: a window that stops moving is a window that never forgets.
+  # A here-string, not `printf | grep -q`: grep -q stops reading at a match, printf can then die on
+  # SIGPIPE, and pipefail turns the match into a failure.
   for f in "$HERE"/.fail-window-*; do
     [ -e "$f" ] || continue
     src="${f##*/.fail-window-}"
-    printf '%s\n' "$failed" | grep -qxF "$src" || record_run "$src" 0
+    grep -qxF "$src" <<<"$failed" || record_run "$src" 0
   done
 
   # Every failing source is recorded before anything returns. An early return on the first one to
@@ -770,11 +772,13 @@ fi
 # stays unready never reaches the budget and fails nothing, so it is counted here per uid, and a
 # third run in a row alerts. A uid not seen this run has settled or left the window, so its count
 # goes. The alert body is this script's own line: the uid stays on the host, in unparsed.log.
+# The match reads a here-string for the reason given in streak_gate: a lost match here deletes the
+# count of a message that is still stuck.
 UNREADY_ALERT_AFTER=3
 UNREADY_SEEN="$(grep -oE '^UNREADY uid=[0-9]+' "$ERR" 2>/dev/null | cut -d= -f2 | LC_ALL=C sort -u)"
 for f in "$HERE"/.unready-*; do
   [ -e "$f" ] || continue
-  printf '%s\n' "$UNREADY_SEEN" | grep -qxF "${f##*/.unready-}" || rm -f "$f"
+  grep -qxF "${f##*/.unready-}" <<<"$UNREADY_SEEN" || rm -f "$f"
 done
 UNREADY_DUE=0
 UNREADY_DUE_UIDS=""
