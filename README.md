@@ -430,31 +430,33 @@ already uses for same-run pairs, and it works.
 
 **A relink deletes a transaction already in your budget.** It never deletes one that any of the
 nine refusals below covers. Among them: it is reconciled, it is dated on or before
-`ACTUAL_MAIL_RECONCILED_THROUGH`, it carries a category or notes, it is a split parent, or it
-satisfies a schedule. A change outside that list does not protect a row. In particular, a hand
+`ACTUAL_MAIL_RECONCILED_THROUGH`, it carries a category or notes that are not blank, it is a split
+parent, or it satisfies a schedule. A change outside that list does not protect a row. In particular, a hand
 entry the loader adopted whose only change from the bank's row is a payee you typed, with no
 category and no notes, can be the row a relink replaces, and the payee name you typed goes with it. Every deletion is named on stdout, and the count is separate from `transfers`
 in the run line, because "2 transfers" and "2 transfers, one of which replaced a row already in
 your budget" are different facts.
 
-**Nine cases are refused** and fall back to reporting `left unlinked`. Every one costs a link and
-nothing else, which is the trade: a missing link is an annoyance, a wrong delete is money or work
-you cannot get back.
+**Nine cases are refused** and fall back to reporting `left unlinked`, except a pair that is already
+linked, which is skipped and not counted. Every one costs a link and nothing else, which is the
+trade: a missing link is an annoyance, a wrong delete is money or work you cannot get back.
 
 - the existing row is **reconciled** — you have balanced that period, and deleting would unbalance it
 - it is dated **on or before `ACTUAL_MAIL_RECONCILED_THROUGH`** — settled history, whatever its
   reconciled flag says
-- it has a **category or notes** — someone filed it, and that work would go with the row. This is
-  also what keeps a hand entry the loader adopted safe when the other leg arrives later, as long as
-  it has a category or notes: a payee edit alone is not checked, and is lost if the row is replaced
-- it is **already part of a transfer** — it is not stale
+- it has a **category or notes** — someone filed it, and that work would go with the row. Notes that
+  hold only spaces or line breaks do not count. This is also what keeps a hand entry the loader
+  adopted safe when the other leg arrives later, as long as it has a category or notes: a payee edit
+  alone is not checked, and is lost if the row is replaced
+- it is **already part of a transfer** — it is not stale, and the pair is already linked, so it is not
+  added to the `left unlinked` count
 - it is a **split parent** — deleting it deletes every category you typed into the split
 - its `imported_id` is the **joined** form — it stands for two source rows, so replacing it with a
   pair covering one of them loses the other
 - it **satisfies a schedule** — deleting it shows that schedule as unpaid again
-- the same source row is **present in more than one account**, which happens after a mapping
-  change. Deleting one copy and writing the transfer over the top leaves the other copy plus
-  Actual's mirrored leg, and the amount is counted twice
+- the same source row is **present more than once**, in two accounts (which happens after a mapping
+  change) or twice in one. Deleting one copy and writing the transfer over the top leaves the other
+  copy plus Actual's mirrored leg, and the amount is counted twice
 - the replacement write would be **filtered by a legacy digest** in the target account, which
   would leave you with a deletion and nothing written
 
@@ -527,8 +529,9 @@ line under `ACTUAL_MAIL_CLAIMS_CATEGORY`. Each repaid claim then gets `paid <dat
 notes, which closes it. Any other payout is left for you with a notice: two sets fit, none fits,
 the payout is larger than every open claim together, or a `claimed` figure cannot be read (the
 word `claimed` with no amount after it counts as unreadable). A credit from the payer with no open
-claims is ordinary pay and is left without a notice. A payout larger than its claims is never split
-automatically, because the same payer often pays your salary too, and a split would file most of a
+claims dated on or before it is ordinary pay and is left without a notice, even when later claims
+are open. A payout larger than its claims is never split automatically, because the
+same payer often pays your salary too, and a split would file most of a
 salary as claims.
 
 A payout you split by hand counts too. Any line of a split credit from the claim payer whose notes
@@ -558,8 +561,9 @@ settling between the extract and a later fetch would look like a gap.
 notice `Wise balance differs from Actual, the likely rows are listed on the host`. The notice
 carries no amounts. The figures go to stdout as `WISE OFF`, followed by every entry of the last 60
 days on that account with no import id, as `UNIMPORTED` lines, since a hand entry is the likeliest
-cause. An automatic correction for gaps up to S$1.00 was built and withdrawn before release: a
-budget rule can turn the inserted row into a split that a read-back cannot see, which would leave
+cause. The lines inside a split are left out of that list. An automatic correction for gaps up to
+S$1.00 was built and withdrawn before release: a budget rule can turn the inserted
+row into a split that a read-back cannot see, which would leave
 a wrong adjustment standing. It is an open item in `docs/BACKLOG.md`. With no figure the line says
 `wise unknown`, tend prints a notice that the balance could not be checked, and the run does not
 fail. Under `run.sh` that notice is alerted only when the Wise source itself worked. When the source
@@ -763,8 +767,9 @@ substitute for reading your own diff. It catches shapes, not everything.
    cases listed under "When one leg arrived in an earlier run" above.
 
    The `transfer(s) left unlinked` count is narrower than it sounds: it counts only pairs the
-   loader **found** and then refused because one leg was already imported. A run that sees one
-   leg alone counts nothing and says nothing, and the report appears only once a later run's
+   loader **found** and then refused because one leg was already imported. A pair already linked
+   as a transfer in Actual is not counted. A run that sees one leg alone counts
+   nothing and says nothing, and the report appears only once a later run's
    extract window holds both rows again. The bundled seven-day sweep does that for you. A narrow
    `--since`, or a source down for more than a week, does not — those legs are simply never
    reported.

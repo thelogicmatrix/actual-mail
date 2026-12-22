@@ -41,9 +41,9 @@ ACTUAL_MAIL_DRY_RUN=1 (report every change as WOULD ..., write nothing). Also:
 ACTUAL_MAIL_WISE_BALANCE_CENTS, the SGD end balance of the Wise statement the sweep's extract read
 (completed entries only), which run.sh passes on. tend never calls Wise. It only reads, and never
 writes a correction. Equal: wise ok. Any gap: a notice, the figures on stdout as WISE OFF, and every
-entry of the last ${WINDOW_DAYS} days on that account with no imported_id listed on stdout as
-UNIMPORTED (wise off). No figure (the extract's Wise source failed) or no "wise-sgd" in the
-mapping: a notice and wise unknown, never a failed run. Without --balance: wise skipped.
+entry of the last ${WINDOW_DAYS} days on that account with no imported_id, except the lines inside a
+split, listed on stdout as UNIMPORTED (wise off). No figure (the extract's Wise source failed) or
+no "wise-sgd" in the mapping: a notice and wise unknown, never a failed run. Without --balance: wise skipped.
 
 stdout: one CLAIM SPLIT (WOULD SPLIT), CLAIM MARKED (WOULD MARK) or REFUND (WOULD FILE) line per
   change, and the balance check's WISE OFF and UNIMPORTED lines. stderr: counts and "notice: ..."
