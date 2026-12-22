@@ -1,6 +1,7 @@
 import { baseCurrency } from './fx.js';
 import { rowId, toMinorUnits } from '../row.js';
 import { pairRows, namedAccount } from './transfers.js';
+import { UP_TRANSFER, ownMoveTarget, planOwnMoves } from './up.js';
 import { cleanPayee } from '../payee.js';
 import { findAdoptions } from './adopt.js';
 
@@ -32,7 +33,19 @@ export function sgDay(isoish) {
 // inScope filters the reconciliation floor the same way loadRows does, so a run whose only
 // foreign rows are already reconciled does not need the rate service to be up.
 export function inScope(rows, reconciledThrough = null) {
-  return rows.filter((r) => !reconciledThrough || sgDay(r.date) > reconciledThrough);
+  return rows.filter((r) => !reconciledThrough || bookDay(r, reconciledThrough) > reconciledThrough);
+}
+
+// The calendar day a row belongs to. Up stamps each transaction with an offset and shows it under
+// that day, so an Up row takes the day as written. Every other source resolves to Singapore.
+const dayOf = (row, stamp = row.date) => (row.source === 'up' ? stamp.slice(0, 10) : sgDay(stamp));
+
+// The day a row is written under. It is the row's own day, except for a row that was still held
+// when that day was reconciled (`settled`, which only Up rows carry). That row was in no feed then,
+// so skipping it would lose it for good, and its own day is closed, so it takes the day it settled.
+function bookDay(row, reconciledThrough) {
+  const day = dayOf(row);
+  return row.settled && reconciledThrough && day <= reconciledThrough ? dayOf(row, row.settled) : day;
 }
 
 // The mapping key prefix that records a measurement: this account's bank sends no inbound
@@ -73,14 +86,15 @@ export function splitUntracked(rows, mapping) {
 }
 
 export function fxDatesFor(rows, base = baseCurrency()) {
-  return rows.filter((r) => r.currency !== base).map((r) => sgDay(r.date));
+  return rows.filter((r) => !r.charged && r.currency !== base).map((r) => sgDay(r.date));
 }
 
-export function toActualTxn(row, fx = null) {
-  const foreign = row.currency !== baseCurrency();
+export function toActualTxn(row, fx = null, txnDate = dayOf(row)) {
+  // `charged` is what the bank took, in the currency the Actual account is kept in, whatever the
+  // budget's base currency is. It is final, so there is nothing to convert.
+  const foreign = !row.charged && row.currency !== baseCurrency();
   if (foreign && !fx) throw new Error(`no FX rate for ${row.currency} on ${sgDay(row.date)}`);
 
-  const txnDate = sgDay(row.date);
   let amount;
   // The note field belongs to the user. A source:type tag on every row said nothing the
   // account and payee didn't already say, and it crowded out hand-written notes.
@@ -114,6 +128,9 @@ export function toActualTxn(row, fx = null) {
       : `ECB rate date ${fx.rateDate}`;
     notes = `FX ${row.currency} ${row.amount.replace('-', '')} @ ${fx.rate.toFixed(6)} est `
       + `(${rateNote} +${(fx.markup * 100).toFixed(2)}%) - verify at settlement`;
+  } else if (row.charged) {
+    amount = toMinorUnits(row.charged);
+    if (row.currency !== row.charged_currency) notes = `${row.currency} ${row.amount.replace('-', '')}`;
   } else {
     // Integer arithmetic on the decimal string. Math.round(Number('19.99') * 100) is the
     // obvious alternative and is wrong often enough to matter.
@@ -138,7 +155,9 @@ export function toActualTxn(row, fx = null) {
 
 export async function loadRows(rows, mapping, api, rateLookup = () => null, opts = {}) {
   const { reconciledThrough = null, transferPayeeFor = null, onTransfer = () => {},
-          onDelete = () => {}, onAdopt = () => {}, correctionPayees = new Set() } = opts;
+          onDelete = () => {}, onAdopt = () => {}, onPlainMove = () => {},
+          onAdoptMove = () => {}, onMoveProblem = () => {}, onOldHand = () => {},
+          upStartDate = null, correctionPayees = new Set() } = opts;
   const byAccount = new Map();
   const legacyIds = new Map();
   let converted = 0;
@@ -163,6 +182,8 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
   // rate lookup. Counted separately from `skipped`, which means "already reconciled" and is a
   // different fact about a different row.
   const { tracked, untracked } = splitUntracked(rows, mapping);
+  // Without it an entry logged by hand before Up was switched on can be taken for a new one.
+  if (!upStartDate && tracked.some((r) => r.source === 'up')) throw new Error('Up rows need UP_START_DATE');
   const scoped = inScope(tracked, reconciledThrough);
   const skipped = tracked.length - scoped.length;
   // A pot move is two-sided by definition and the pot side is inside the budget, so setting one
@@ -218,7 +239,12 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
   // leg by construction. Two legs thirty seconds apart still fall on different Singapore days
   // across midnight, and a window built from the written side then covered only the written
   // leg's day: the right accounts read over the wrong dates, and the duplicate came back.
-  const dates = scoped.map((r) => sgDay(r.date)).sort();
+  //
+  // An Up row can have two days, and may be in the budget under its own from before the floor passed
+  // it. Its own moves are matched below the floor too, so those days are read as well.
+  const ownRows = canTransfer ? tracked.filter((r) => ownMoveTarget(r, mapping)) : [];
+  const dates = scoped.length === 0 ? [] : [...scoped.flatMap((r) => [dayOf(r), bookDay(r, reconciledThrough)]),
+    ...ownRows.map((r) => dayOf(r))].sort();
   const seen = new Set();
   const seenInAccount = new Map();
   const present = new Map();
@@ -279,6 +305,14 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
     }
     seenInAccount.set(accountId, local);
   }
+
+  // Moves between your own accounts that Up itself identifies: decided in up.js, written below, and
+  // no part of the pairing that follows.
+  const own = planOwnMoves(ownRows, mapping, { present, txnsIn: accountTxns, dayOf,
+    bookDay: (r) => bookDay(r, reconciledThrough), open: (r) => inScope([r], reconciledThrough).length > 0,
+    floor: reconciledThrough, startDate: upStartDate, windowDays: ADOPT_WINDOW_DAYS });
+  const ownIds = new Set(ownRows.map((r) => r.id));
+  const upAccounts = new Set(tracked.filter((r) => r.source === 'up').map((r) => mapping[r.account]));
 
   const { pairs, ambiguous, contested } = canTransfer
     ? pairRows(scoped, mapping)
@@ -460,14 +494,32 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
   // Keyed by the transaction OBJECT, not its imported_id: two rows in one batch can carry one
   // id, and the object is what the dedupe filter hands back.
   const transferTo = new Map();
+  // Up rows written as ordinary that are, or may be, moves between your own accounts: one to an Up
+  // account that is not mapped, or any bank transfer while no up-transfer key exists to judge it by.
+  const plain = new Set();
+  const hasUpRule = Object.keys(mapping).some((k) => k.startsWith(UP_TRANSFER));
+
+  const queue = (accountId, txn) => {
+    if (!byAccount.has(accountId)) byAccount.set(accountId, []);
+    byAccount.get(accountId).push(txn);
+  };
+  for (const { lead, target, ids, day } of own.writes) {
+    const txn = toActualTxn(lead, null, day);
+    delete txn.payee_name;
+    delete txn.imported_payee;
+    txn.payee = transferPayeeFor(target);
+    txn.imported_id = ids;
+    transferTo.set(txn, target);
+    queue(mapping[lead.account], txn);
+  }
 
   for (const row of scoped) {
     // The mirror of this leg is created by Actual from the other side, so writing it here
     // would double the money. Its id still reaches the budget, joined onto the written
     // leg's imported_id below, which is what stops it re-importing later.
-    if (suppressed.has(row.id)) continue;
+    if (suppressed.has(row.id) || ownIds.has(row.id)) continue;
 
-    const txnDate = sgDay(row.date);
+    const txnDate = bookDay(row, reconciledThrough);
 
     const accountId = mapping[row.account];
     // A silently dropped account is exactly the quiet data loss this project exists to
@@ -475,10 +527,12 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
     if (!accountId) throw new Error(`no Actual account mapped for "${row.account}"`);
     // The source goes to the lookup: the markup models a bank's spread and an API source that
     // reports the currency it holds charged none. See NO_SPREAD_SOURCES in fx.js.
-    const fx = row.currency === baseCurrency() ? null : rateLookup(txnDate, row.currency, row.source);
+    const fx = row.charged || row.currency === baseCurrency() ? null : rateLookup(txnDate, row.currency, row.source);
     if (fx) converted += 1;
 
-    const txn = toActualTxn(row, fx);
+    const txn = toActualTxn(row, fx, txnDate);
+    if (row.source === 'up' && (row.type === 'own_transfer'
+      || (!hasUpRule && (row.type === 'transfer_in' || row.type === 'transfer_out')))) plain.add(txn);
     if (pairedLegs.has(row.id)) notAdoptable.add(txn);
     if (row.type === 'pot_transfer') {
       // The pot is its own Actual account, so this is a transfer between two accounts, not
@@ -553,8 +607,7 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
       legacyIds.set(txn.imported_id, legacy);
     }
 
-    if (!byAccount.has(accountId)) byAccount.set(accountId, []);
-    byAccount.get(accountId).push(txn);
+    queue(accountId, txn);
   }
 
   // addTransactions, not importTransactions. Actual's importer fuzzy-matches an incoming
@@ -564,8 +617,9 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
   // reported success. Dedup on our own deterministic imported_id instead: it matches the
   // same row and nothing else, and what it skips it counts out loud.
   let imported = 0;
-  let alreadyPresent = 0;
+  let alreadyPresent = own.present;
   let adopted = 0;
+  let plainMoves = 0;
   let adoptAmbiguous = 0;
   try {
     // Before any write, so the transfer's mirrored leg cannot land beside the row it replaces.
@@ -574,6 +628,19 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
     for (const e of toDelete) {
       await api.deleteTransaction(e.txnId);
       onDelete(e);
+    }
+    for (const move of own.problems) {
+      const { amount } = toActualTxn(move.lead);
+      onMoveProblem({ reason: move.reason, ids: move.ids, date: move.day, amount, payee: move.lead.payee });
+    }
+    for (const old of own.oldHands.values()) onOldHand(old);
+    // Only the id: the entry keeps its date, notes and category as they were typed. A caller whose
+    // api cannot update still writes nothing, since the move is in the budget.
+    for (const move of own.adopt) {
+      if (!canClear) { alreadyPresent += move.live.length; continue; }
+      await api.updateTransaction(move.hand.id, { imported_id: move.ids });
+      adopted += 1;
+      onAdoptMove({ date: move.day, amount: move.hand.amount, from: move.from, to: move.to, hand: move.hand });
     }
     for (const [accountId, txns] of byAccount) {
       const legacySeen = seenInAccount.get(accountId) ?? new Set();
@@ -606,7 +673,8 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
       const adoptedHere = new Set();
       if (canClear) {
         const found = findAdoptions(fresh.filter((t) => !t.payee && !notAdoptable.has(t)),
-          accountTxns.get(accountId) ?? [],
+          // An entry from before Up's start date is not the record of anything Up sent.
+          (accountTxns.get(accountId) ?? []).filter((t) => !upAccounts.has(accountId) || t.date >= upStartDate),
           { floor: reconciledThrough, windowDays: ADOPT_WINDOW_DAYS, correctionPayees });
         for (const { txn, hand } of found.adopt) {
           await api.updateTransaction(hand.id, { imported_id: txn.imported_id, date: txn.date,
@@ -628,6 +696,10 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
       // of money exactly when one happened. A throw above reports nothing, matching the rows
       // that never landed.
       for (const t of written) {
+        if (plain.has(t)) {
+          plainMoves += 1;
+          onPlainMove({ date: t.date, amount: t.amount, payee: t.imported_payee });
+        }
         const to = transferTo.get(t);
         if (!to) continue;
         transfers += 1;
@@ -677,5 +749,6 @@ export async function loadRows(rows, mapping, api, rateLookup = () => null, opts
   }
   return { imported, converted, skipped, alreadyPresent, untracked: untracked.length,
            transfers, transfersAlreadySeparate, transfersRelinked, mirrorsCleared, ambiguous,
-           adopted, adoptAmbiguous };
+           adopted, adoptAmbiguous, plainMoves, withinAccount: own.withinAccount,
+           moveProblems: own.problems.length };
 }

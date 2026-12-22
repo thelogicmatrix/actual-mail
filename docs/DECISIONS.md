@@ -237,3 +237,17 @@ back-fill date.
 - Forgejo's squash merge authors the commit with the Forgejo account's primary email, so PR #1 (45ef4ab) published `thelogicmatrix@gmail.com` to `github/main` and the history scan went red on it.
 - Nathan's call, 2026-09-24: the address is fine to have public. It is already on every public `lm-tools` commit. The gate allows that one address, both ends anchored, so any other address at the same domain is still a finding. The commits the history rewrite reauthored to noreply stay as they are.
 - Status: allowed 2026-09-24, one unit test.
+
+## Up Bank: settled rows, in AUD, with Up's own word on what is a transfer
+
+- Settled only. A held amount can change and a hold can vanish, and the job runs hourly, so waiting costs little.
+- Up rows skip the FX path. The accounts are kept in AUD inside an SGD budget, and `charged` on the row is the settled figure. Sending them through `toActualTxn`'s conversion would have written every AUD purchase as an SGD estimate.
+- Every run asks from `UP_START_DATE`, not from the run's window. `filter[since]` works on `createdAt` (up-banking/api issue 179, a user's report, the reference does not say), so a one-day window never sees a purchase that settles two days later.
+- Up has its own path (`src/load/up.js`) and never enters `pairRows` or the payee fallback. Sharing them paired an Up card purchase with an unrelated credit of the same amount (review of 2026-12-22).
+- A move is matched against the whole budget first, reconciled days included, and the floor then limits writes only. The other order booked a move across midnight twice once its first day was reconciled.
+- Only a transfer between the two expected accounts for the expected signed amount counts as booked. Anything else carrying the id is reported and left, because a person may have edited it.
+- A hand entry from before `UP_START_DATE` is never matched, and a later one belongs to the move nearest to it. Matching by amount within a week took last week's regular transfer for this week's, which was then never booked.
+- Days are the calendar day in Up's own offset, for the booking day and the start date, so they match the app. Every other source stays on the Singapore day.
+- Transfers use Up's `transferAccount`. A round-up exists as one row, on the Saver, because the API folds the Spending side into the purchase (up-banking/api issue 131). Requiring two rows would have booked every round-up as income and left Spending too high.
+- A purchase whose day was reconciled while it was held is written on its settlement day. Skipping it would lose it with only a `skipped` count to show for it.
+- Status: built 2026-12-22 from the public documentation, with no live call. Unproven until the first real run: how Up describes a move to another bank, and whether a card refund carries `cardPurchaseMethod`.

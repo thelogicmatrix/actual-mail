@@ -17,6 +17,7 @@ between them is the whole interface.
 | `src/parsers/trust-sg.js` | Trust Bank alert-email parsers, one per message shape |
 | `src/parsers/uob-sg.js` | UOB alert-email parsers, one per message shape |
 | `src/sources/wise.js` | Wise API client |
+| `src/sources/up.js` | Up Bank API client, settled transactions only |
 | `src/row.js` | the normalised row, and the deterministic row id |
 | `src/output.js` | CSV and JSONL rendering |
 | `src/retry.js` | the one retry policy both sources use — the resolver blips, not the services |
@@ -28,6 +29,7 @@ between them is the whole interface.
 | `src/load/load.js` | reads JSONL on stdin, maps accounts, dedupes, writes to Actual |
 | `src/load/fx.js` | foreign-amount conversion (ECB reference rate, plus a measured blended markup on alert-derived rows only) |
 | `src/load/transfers.js` | which rows are two sides of one internal movement, and which single rows name their own counterparty account |
+| `src/load/up.js` | which Up rows are moves between your own accounts, and what each needs: write, adopt, report or nothing |
 
 Both halves ship in one package on purpose. The extract/load seam is the pipe, not the npm
 registry, so Part 1 stays Actual-agnostic and a non-Actual consumer simply ignores the second

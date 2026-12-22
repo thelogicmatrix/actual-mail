@@ -58,7 +58,7 @@ writeFileSync(MAPPING_UNTRACKED, JSON.stringify({
 // A one-character slip in the prefix. The ordinary `wise-aud` key is still present — the state
 // the README recommends — so without a guard the row imports, takes the FX path and invents an
 // SGD debit, with the run reporting success. There is no fuzzy match for this; what makes it
-// catchable is that the mapping has exactly three legal prefixes and this is not one of them.
+// catchable is that the mapping has exactly four legal prefixes and this is not one of them.
 const MAPPING_TYPO_PREFIX = join(TMP, 'mapping-typo-prefix.json');
 writeFileSync(MAPPING_TYPO_PREFIX, JSON.stringify({
   '0000': '00000000-0000-0000-0000-00000000000a',
@@ -215,6 +215,7 @@ function run(lines, env = {}, { stub = false } = {}, spawnImpl = spawnSync) {
       ACTUAL_BUDGET_PASSWORD: 'budget-pw',
       ACTUAL_DATA_DIR: join(TMP, 'cache'),
       ACTUAL_MAIL_DRY_RUN: '1',
+      UP_START_DATE: '2026-07-01',
       ...env,
     },
   });
@@ -467,17 +468,19 @@ test('any other download error propagates through the shutdown, which is not sup
 
 // --- the example mapping ------------------------------------------------------------------
 
-test('mapping.example.json shows all six key shapes the README describes', () => {
+test('mapping.example.json shows all eight key shapes the README describes', () => {
   // The four-digit account key is the least guessable of them and a hard error on a user's first
   // PayNow transfer, and it was the one the example left out. The count is asserted too: without
   // it, deleting a line from the example failed nothing, which is how a shape goes missing again.
   const keys = Object.keys(JSON.parse(readFileSync(new URL('../mapping.example.json', import.meta.url))));
-  assert.equal(keys.length, 7, 'six shapes, and the named shape appears twice');
+  assert.equal(keys.length, 9, 'eight shapes, and the named shape appears twice');
   assert.ok(keys.includes('card'), 'a card key');
   assert.ok(keys.includes('main'), 'a main-account key');
   assert.ok(keys.some((k) => /^\d{4}$/.test(k)), 'a four-digit account key');
   assert.ok(keys.some((k) => k.startsWith('pot:')), 'a pot key');
   assert.ok(keys.some((k) => k.startsWith('wise-')), 'a Wise balance key');
+  assert.ok(keys.some((k) => /^up-[0-9a-f-]{36}$/.test(k)), 'an Up account key');
+  assert.ok(keys.some((k) => k.startsWith('up-transfer:')), 'an up-transfer key');
   // The licence key, and it has to be four-digit: the loader now warns about any other shape,
   // because a payee names an account by digits and never by a name.
   assert.ok(keys.some((k) => /^no-inbound-alert:\d{4}$/.test(k)), 'a no-inbound-alert licence key');
@@ -1049,4 +1052,110 @@ test('a failed load with the sink off queues nothing', async () => {
   const r = await runSink([ROW, ROW2], { ACTUAL_DATA_DIR: cache, STUB_SYNC_FAIL: '1' });
   assert.equal(r.status, 1);
   assert.deepEqual(pendingNames(cache), []);
+});
+
+// --- Up ------------------------------------------------------------------------------------
+// The rules are in test/load/up.test.js. These cover what the command adds: the mapping checks,
+// the stdin checks on the fields only Up rows carry, and which stream each line goes to.
+
+const UP_TARGET = '00000000-0000-0000-0000-00000000000a';
+const UP_ACCT = `up-${UP_TARGET}`;
+const upMapping = (name, extra) => {
+  const file = join(TMP, name);
+  writeFileSync(file, JSON.stringify({ [UP_ACCT]: UP_TARGET, ...extra }));
+  return file;
+};
+const UP_ROW = { id: 'up-1', source: 'up', account: UP_ACCT, date: '2026-07-28T01:00:00.000Z',
+  amount: '-20.00', currency: 'AUD', payee: 'Test Bank', type: 'transfer_out', raw_ref: 'r1',
+  charged: '-20.00', charged_currency: 'AUD', settled: '2026-07-28T01:00:00.000Z' };
+
+test('an Up bank transfer with no up-transfer key: a count on stderr, the row on stdout', () => {
+  const r = run([UP_ROW], { ACTUAL_MAIL_MAPPING: upMapping('up-plain.json') }, { stub: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /1 row\(s\) would be written, 1 Up move\(s\) imported as ordinary/);
+  assert.ok(!r.stderr.includes('Test Bank'), 'a payee never reaches the alert channel');
+  assert.match(r.stdout, /^UP ORDINARY 2026-07-28 +-2000 +Test Bank$/m);
+});
+
+test('the same row with an up-transfer key is a transfer', () => {
+  const r = run([UP_ROW], { ACTUAL_MAIL_MAPPING: upMapping('up-rule.json',
+    { 'up-transfer:test bank': '00000000-0000-0000-0000-00000000000b' }) }, { stub: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /1 transfer\(s\)/);
+  assert.ok(!/ordinary/.test(r.stderr), r.stderr);
+});
+
+test('an up-transfer key with no text, or no account, is refused', () => {
+  // Empty text is contained in every description, so every bank transfer would become this one.
+  for (const [i, extra] of [{ 'up-transfer: ': UP_TARGET }, { 'up-transfer:Test Bank': null }].entries()) {
+    const r = run([UP_ROW], { ACTUAL_MAIL_MAPPING: upMapping(`up-bad-${i}.json`, extra) }, { stub: true });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /up-transfer:/);
+  }
+});
+
+test('a malformed charged amount or settled date is refused by line', () => {
+  const env = { ACTUAL_MAIL_MAPPING: upMapping('up-stdin.json') };
+  const a = run([{ ...UP_ROW, charged: '1,000.00' }], env);
+  assert.equal(a.status, 1);
+  assert.match(a.stderr, /line 1: charged/);
+  const b = run([{ ...UP_ROW, settled: 'soon' }], env);
+  assert.equal(b.status, 1);
+  assert.match(b.stderr, /line 1: settled/);
+});
+
+test('an Up move whose row is in the budget unlinked: a notice with no values, the row on stdout', () => {
+  const r = run([UP_ROW], { ACTUAL_MAIL_MAPPING: upMapping('up-unlinked.json',
+    { 'up-transfer:test bank': '00000000-0000-0000-0000-00000000000b' }),
+  STUB_EXISTING: JSON.stringify({ [UP_TARGET]: [{ id: 'old-1', date: '2026-07-28', amount: -2000, imported_id: 'up-1' }] }) },
+  { stub: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /^notice: 1 Up move\(s\) need a look, listed on the host$/m);
+  assert.ok(!/Test Bank|2000|old-1/.test(r.stderr), r.stderr);
+  assert.match(r.stdout, /^UP MOVE NOT LINKED 2026-07-28 +-2000 +Test Bank .*old-1/m);
+});
+
+test('an Up move already entered by hand: WOULD ADOPT, naming the day it was entered under', () => {
+  const other = '00000000-0000-0000-0000-00000000000b';
+  const r = run([UP_ROW], { ACTUAL_MAIL_MAPPING: upMapping('up-hand.json', { 'up-transfer:test bank': other }),
+    STUB_EXISTING: JSON.stringify({
+      [UP_TARGET]: [{ id: 'hand-1', date: '2026-07-27', amount: -2000, transfer_id: 'hand-2' }],
+      [other]: [{ id: 'hand-2', date: '2026-07-27', amount: 2000, transfer_id: 'hand-1' }] }) }, { stub: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /0 row\(s\) would be written, 1 adopted/);
+  assert.match(r.stdout, /^WOULD ADOPT MOVE 2026-07-28 +-2000 .*hand-1.*entered as 2026-07-27$/m);
+});
+
+test('a dry run lists a same-amount transfer entered just before the start date, and books the move', () => {
+  const other = '00000000-0000-0000-0000-00000000000b';
+  const env = { UP_START_DATE: '2026-07-28', ACTUAL_MAIL_MAPPING: upMapping('up-old.json', { 'up-transfer:test bank': other }),
+    STUB_EXISTING: JSON.stringify({
+      [UP_TARGET]: [{ id: 'hand-1', date: '2026-07-21', amount: -2000, transfer_id: 'hand-2' }],
+      [other]: [{ id: 'hand-2', date: '2026-07-21', amount: 2000, transfer_id: 'hand-1' }] }) };
+  const r = run([UP_ROW], env, { stub: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /1 row\(s\) would be written, 1 transfer\(s\)/);
+  assert.match(r.stdout, /^UP HAND ENTRY BEFORE START 2026-07-21 +-2000 .*hand-1$/m);
+  const real = run([UP_ROW], { ...env, ACTUAL_MAIL_DRY_RUN: '', ACTUAL_MAIL_RECONCILED_THROUGH: '2026-07-01' }, { stub: true });
+  assert.ok(!real.stdout.includes('BEFORE START'), 'the rehearsal is where it is looked at');
+});
+
+test('Up rows without UP_START_DATE are refused, and other rows do not need it', () => {
+  const mapping = { ACTUAL_MAIL_MAPPING: upMapping('up-nostart.json') };
+  for (const UP_START_DATE of ['', 'soon']) {
+    const r = run([UP_ROW], { ...mapping, UP_START_DATE }, { stub: true });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /UP_START_DATE/);
+  }
+  assert.equal(run([ROW], { UP_START_DATE: '' }, { stub: true }).status, 0);
+});
+
+test('an Up move linked to another account is named on stdout', () => {
+  const [b, c] = ['00000000-0000-0000-0000-00000000000b', '00000000-0000-0000-0000-00000000000c'];
+  const r = run([UP_ROW], { ACTUAL_MAIL_MAPPING: upMapping('up-wrong.json', { 'up-transfer:test bank': b }),
+    STUB_EXISTING: JSON.stringify({
+      [UP_TARGET]: [{ id: 'old-1', date: '2026-07-28', amount: -2000, imported_id: 'up-1', transfer_id: 'c-1' }],
+      [c]: [{ id: 'c-1', date: '2026-07-28', amount: 2000, transfer_id: 'old-1' }] }) }, { stub: true });
+  assert.match(r.stderr, /^notice: 1 Up move\(s\) need a look/m);
+  assert.match(r.stdout, /^UP MOVE LINKED DIFFERENTLY 2026-07-28 +-2000 +Test Bank .*old-1/m);
 });

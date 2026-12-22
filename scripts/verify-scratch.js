@@ -69,7 +69,7 @@ try {
       if (!p) throw new Error(`no transfer payee for account ${id}`);
       return p;
     };
-    const opts = { reconciledThrough: RECONCILED_THROUGH, transferPayeeFor };
+    const opts = { reconciledThrough: RECONCILED_THROUGH, transferPayeeFor, upStartDate: process.env.UP_START_DATE };
 
     // --- the delete path -------------------------------------------------------------------
     //

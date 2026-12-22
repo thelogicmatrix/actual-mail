@@ -34,8 +34,11 @@ export function feedRow(row) {
   let kind = 'credit';
   if (minor < 0) kind = 'debit';
   else if (row.type === 'transfer_in' && !isWiseCard(row)) kind = 'transfer-in';
+  // What the bank took for a converted purchase, when it said (Up does, an alert does not).
+  const charged = row.charged && row.charged_currency !== row.currency
+    ? { charged: { cents: Math.abs(toMinorUnits(row.charged)), currency: row.charged_currency } } : {};
   return { rowId: row.id, source: row.source, account: row.account, date: row.date,
-    amount: Math.abs(minor), currency: row.currency, payee: row.payee, kind };
+    amount: Math.abs(minor), currency: row.currency, ...charged, payee: row.payee, kind };
 }
 
 // The feed counts card spending, so only card movements go: a purchase, a cancellation, a refund

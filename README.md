@@ -3,7 +3,7 @@
 Turns your bank's transaction-alert emails into [Actual Budget](https://actualbudget.org)
 transactions.
 
-Two commands, one pipe. `actual-mail` reads your mailbox (and optionally the Wise API) and
+Two commands, one pipe. `actual-mail` reads your mailbox (and optionally the Wise and Up APIs) and
 writes normalised rows to stdout as csv or jsonl. `actual-mail-load` reads those rows on
 stdin and writes them into Actual. The first half has no idea Actual exists, so the csv goes
 into YNAB, Firefly III, Beancount or a spreadsheet just as happily.
@@ -13,7 +13,7 @@ into YNAB, Firefly III, Beancount or a spreadsheet just as happily.
 Probably not yet, and that is the honest answer rather than a disclaimer.
 
 Bundled sources: **Trust Bank (Singapore)** and **UOB (Singapore)**, both via alert email;
-**Wise**, via its API rather than email. Only the first two are *parsers* — Wise returns
+**Wise** and **Up Bank (Australia)**, via their APIs rather than email. Only the first two are *parsers* — an API returns
 structured data, so there is no mail to parse and no fixture to redact.
 
 Every bank writes its own alert emails and changes them without notice, so nobody can promise
@@ -202,6 +202,91 @@ to the addresses you allowlist, so calls from anywhere else return **403** and t
 loudly, and every currency balance you hold becomes its own row account named
 `wise-<currency>`, so each one needs its own key in `mapping.json`.
 
+### Up Bank, optional
+
+Reads settled transactions from every Up account through [Up's personal API](https://developer.up.com.au),
+on every run. It only reads.
+
+| Setting | Where | What it is |
+|---|---|---|
+| `UP_API_TOKEN` | `.env` | Personal access token, made in the Up app under Data Sharing. Unset, the source is off and says nothing. Up allows one token at a time, so making a new one ends the old. |
+| `UP_START_DATE` | `config.env` | `YYYY-MM-DD`, the first day you did **not** log by hand, as the Up app shows days. Purchases made before it are skipped, even ones that settle later. Required once the token is set. |
+| `up-<account id>` | `mapping.json` | One key per Up account. Several Savers can share one Actual account. `actual-mail --up-accounts` lists the keys. An account you don't track, such as a joint one, takes `"untracked:up-<account id>": null`. |
+| `up-transfer:<text>` | `mapping.json` | Recognises moves to and from your account at a bank with no feed. The value is that account's Actual id. |
+
+**Keep the Actual accounts in AUD.** An Up row is written at the AUD figure Up settled, whatever
+`BASE_CURRENCY` is, and is never converted. A foreign purchase carries its original amount and
+currency on the row and in the transaction's note.
+
+**Only settled transactions are imported.** A purchase is dated the day it was made, as the Up
+app shows it, not the Singapore day. If that day has
+been reconciled by the time it settles, it takes the settlement day instead, so the floor cannot
+lose it. Each run asks for everything since `UP_START_DATE`, because Up filters on the day a
+transaction was created and a shorter window would miss one that settles late.
+
+**Moves between your own Up accounts are transfers.** Up names the other account, so nothing is
+guessed, and one row is enough to book both legs. That matters for round-ups, which Up reports on
+the Saver only. A move to a Saver that is not in the mapping is imported as an ordinary row and
+reported.
+
+**Moves to another bank need `up-transfer:<text>`.** The text is matched, ignoring case, against Up's
+description and raw bank text. Card purchases are never matched, because a shop can share a bank's
+name. Text that fits two keys for different accounts is left as an ordinary row. A payment to
+someone else that contains the text would be booked as a transfer, so use the longest text that
+fits. Until you have a key, bank transfers are imported as ordinary rows, the run line counts them
+as `N Up move(s) imported as ordinary`, and stdout names each on an `UP ORDINARY` line, which is
+where to read the text for the key. Adding a key does not change rows already imported. Each one still
+above the floor is reported as `UP MOVE NOT LINKED` until you link it by hand.
+
+**A move already in your budget is not booked twice.** Before writing one, the loader looks for a
+linked transfer you entered yourself on or after `UP_START_DATE`: same two accounts, same direction
+and amount, within 7 days, and nearer to this move than to any other. One match takes the move's id
+and keeps your date, notes and category (`ADOPTED MOVE`). With two or more it writes nothing and
+lists them (`UP MOVE UNCLEAR`). An entry from before the start date is never matched, for moves and
+purchases alike.
+
+An imported move counts as booked only while it is a transfer between the right two accounts for the
+right amount. One that is no longer a transfer (`UP MOVE NOT LINKED`), or is linked to another account
+or for another amount (`UP MOVE LINKED DIFFERENTLY`), is listed and left alone. That happens after
+you correct an `up-transfer:` key: fix the earlier transfer by hand. All three kinds also raise a
+notice carrying only a count.
+
+#### Switching it on
+
+Stop logging Up by hand from the start date. Then, in the deployment directory:
+
+1. Build the new image under its own tag, so scheduled runs keep the old one:
+   `docker build -t actual-mail:up <source>`.
+2. Put `UP_API_TOKEN` and `UP_START_DATE` in a temporary `up.env`, mode 600, and list the accounts:
+   `docker run --rm --env-file up.env actual-mail:up --up-accounts`.
+3. Copy `mapping.json` to `mapping.up.json` and add the `up-` keys there.
+4. Rehearse. This reads Up and the budget and writes to neither:
+
+   ```bash
+   docker run --rm --env-file up.env actual-mail:up --source up --format jsonl > up.jsonl
+   docker run --rm -i --network <network> --env-file .env --env-file config.env --env-file up.env \
+     -e ACTUAL_MAIL_DRY_RUN=1 -e ACTUAL_MAIL_MAPPING=/app/mapping.json \
+     -v "$PWD/mapping.up.json:/app/mapping.json:ro" \
+     --entrypoint node actual-mail:up /app/bin/actual-mail-load.js < up.jsonl
+   ```
+
+   Check the `DRY` lines against the Up app, and add an `up-transfer:` key for any `UP ORDINARY` line
+   that is a move to your other bank. `UP HAND ENTRY BEFORE START` lists transfers you entered in the
+   week before the start date for the same amount as a new one. They are left as they are and the new
+   one is booked, which is right for a regular transfer. Look only for one that you entered under an
+   earlier day than Up shows, which would then be in the budget twice.
+5. Go live in this order: tag the new image `actual-mail`, replace `mapping.json`, add
+   `UP_START_DATE` to `config.env`, and add `UP_API_TOKEN` to `.env` last. The token is what switches
+   the source on. An older image refuses an `up-transfer:` key and stops every source, so the image
+   goes first.
+6. Run `run.sh` once, compare the balances with the app (which also counts held purchases), and
+   delete `up.env`, `up.jsonl` and `mapping.up.json`.
+
+#### Switching it off
+
+Remove `UP_API_TOKEN` from `.env`. The next run skips Up and nothing else changes. Imported rows stay.
+Before going back to an image without this source, also remove the `up-transfer:` keys.
+
 ### Actual, read by `actual-mail-load`
 
 | Variable | Example | What it is |
@@ -286,14 +371,17 @@ check. It lists every missing key at once.
   "wise-sgd": "<actual account id>",
   "pot:Buffer": "<actual account id>",
   "no-inbound-alert:0000": "<actual account id>",
-  "untracked:wise-aud": null
+  "untracked:wise-aud": null,
+  "up-<up account id>": "<actual account id>",
+  "up-transfer:Other Bank": "<actual account id>"
 }
 ```
 
-Six shapes appear there, and `mapping.example.json` shows all of them: a named account a
+Eight shapes appear there, and `mapping.example.json` shows all of them: a named account a
 parser chose (`card`, `main`), the last four digits of an account the alert email quoted, a
 Wise currency balance (`wise-<currency>` in lower case), `pot:<Pot Name>` for a savings pot,
-and `no-inbound-alert:<key>` and `untracked:<key>`, both described below.
+`no-inbound-alert:<key>` and `untracked:<key>`, both described below, and `up-<account id>` and
+`up-transfer:<text>`, described under [Up Bank](#up-bank-optional).
 
 `no-inbound-alert:<key>` records one measurement: **that bank sends you no alert when money
 arrives.** Its value is the same account id `<key>` itself maps to.
@@ -383,8 +471,8 @@ three.
 A **typo is refused rather than absorbed**, and it has to be, because the failure is not a
 missing import but an invented one: `untraked:wise-aud` is not a licence, so the ordinary key
 beside it still resolves and the row is converted into the wrong account with the run reporting
-success. The mapping has exactly three legal prefixes — `pot:`, `no-inbound-alert:`,
-`untracked:` — and any other prefixed key stops the run. So does an `untracked:` key whose value
+success. The mapping has exactly four legal prefixes — `pot:`, `no-inbound-alert:`,
+`untracked:`, `up-transfer:` — and any other prefixed key stops the run. So does an `untracked:` key whose value
 is not `null`, and one written over a pot target, which could never have fired. All of them are
 reported in one run rather than one per run.
 

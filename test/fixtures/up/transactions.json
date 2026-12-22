@@ -1,0 +1,169 @@
+{
+  "data": [
+    {
+      "type": "transactions",
+      "id": "00000000-0000-0000-0001-000000000001",
+      "attributes": {
+        "status": "SETTLED",
+        "rawText": "TEST CAFE",
+        "description": "Test Cafe",
+        "message": null,
+        "isCategorizable": true,
+        "holdInfo": {
+          "amount": { "currencyCode": "AUD", "value": "-4.30", "valueInBaseUnits": -430 },
+          "foreignAmount": null
+        },
+        "roundUp": {
+          "amount": { "currencyCode": "AUD", "value": "-0.50", "valueInBaseUnits": -50 },
+          "boostPortion": null
+        },
+        "cashback": null,
+        "amount": { "currencyCode": "AUD", "value": "-4.50", "valueInBaseUnits": -450 },
+        "foreignAmount": null,
+        "cardPurchaseMethod": { "method": "CONTACTLESS", "cardNumberSuffix": "0000" },
+        "settledAt": "2026-01-12T04:00:00+11:00",
+        "createdAt": "2026-01-10T09:15:00+11:00",
+        "transactionType": "Purchase",
+        "note": null,
+        "performingCustomer": { "displayName": "Test" },
+        "deepLinkURL": "up://transaction/test-1"
+      },
+      "relationships": {
+        "account": { "data": { "type": "accounts", "id": "00000000-0000-0000-0000-00000000000a" } },
+        "transferAccount": { "data": null },
+        "category": { "data": null },
+        "parentCategory": { "data": null },
+        "tags": { "data": [] },
+        "attachment": { "data": null }
+      }
+    },
+    {
+      "type": "transactions",
+      "id": "00000000-0000-0000-0001-000000000002",
+      "attributes": {
+        "status": "SETTLED",
+        "rawText": "TEST WARUNG",
+        "description": "Test Warung",
+        "message": null,
+        "isCategorizable": true,
+        "holdInfo": null,
+        "roundUp": null,
+        "cashback": null,
+        "amount": { "currencyCode": "AUD", "value": "-107.92", "valueInBaseUnits": -10792 },
+        "foreignAmount": { "currencyCode": "IDR", "value": "-1053698,77", "valueInBaseUnits": -105369877 },
+        "cardPurchaseMethod": { "method": "CARD_ON_FILE", "cardNumberSuffix": "0000" },
+        "settledAt": "2026-01-13T04:00:00+11:00",
+        "createdAt": "2026-01-11T20:00:00+11:00",
+        "transactionType": null,
+        "note": null,
+        "performingCustomer": { "displayName": "Test" },
+        "deepLinkURL": "up://transaction/test-2"
+      },
+      "relationships": {
+        "account": { "data": { "type": "accounts", "id": "00000000-0000-0000-0000-00000000000a" } },
+        "transferAccount": { "data": null },
+        "category": { "data": null },
+        "parentCategory": { "data": null },
+        "tags": { "data": [] },
+        "attachment": { "data": null }
+      }
+    },
+    {
+      "type": "transactions",
+      "id": "00000000-0000-0000-0001-000000000003",
+      "attributes": {
+        "status": "SETTLED",
+        "rawText": null,
+        "description": "Transfer to Test Saver",
+        "message": null,
+        "isCategorizable": false,
+        "holdInfo": null,
+        "roundUp": null,
+        "cashback": null,
+        "amount": { "currencyCode": "AUD", "value": "-50.00", "valueInBaseUnits": -5000 },
+        "foreignAmount": null,
+        "cardPurchaseMethod": null,
+        "settledAt": "2026-01-11T10:00:00+11:00",
+        "createdAt": "2026-01-11T10:00:00+11:00",
+        "transactionType": "Transfer",
+        "note": null,
+        "performingCustomer": { "displayName": "Test" },
+        "deepLinkURL": "up://transaction/test-3"
+      },
+      "relationships": {
+        "account": { "data": { "type": "accounts", "id": "00000000-0000-0000-0000-00000000000a" } },
+        "transferAccount": { "data": { "type": "accounts", "id": "00000000-0000-0000-0000-00000000000b" } },
+        "category": { "data": null },
+        "parentCategory": { "data": null },
+        "tags": { "data": [] },
+        "attachment": { "data": null }
+      }
+    },
+    {
+      "type": "transactions",
+      "id": "00000000-0000-0000-0001-000000000004",
+      "attributes": {
+        "status": "HELD",
+        "rawText": "TEST HOTEL",
+        "description": "Test Hotel",
+        "message": null,
+        "isCategorizable": true,
+        "holdInfo": {
+          "amount": { "currencyCode": "AUD", "value": "-200.00", "valueInBaseUnits": -20000 },
+          "foreignAmount": null
+        },
+        "roundUp": null,
+        "cashback": null,
+        "amount": { "currencyCode": "AUD", "value": "-200.00", "valueInBaseUnits": -20000 },
+        "foreignAmount": null,
+        "cardPurchaseMethod": null,
+        "settledAt": null,
+        "createdAt": "2026-01-12T12:00:00+11:00",
+        "transactionType": null,
+        "note": null,
+        "performingCustomer": { "displayName": "Test" },
+        "deepLinkURL": "up://transaction/test-4"
+      },
+      "relationships": {
+        "account": { "data": { "type": "accounts", "id": "00000000-0000-0000-0000-00000000000a" } },
+        "transferAccount": { "data": null },
+        "category": { "data": null },
+        "parentCategory": { "data": null },
+        "tags": { "data": [] },
+        "attachment": { "data": null }
+      }
+    },
+    {
+      "type": "transactions",
+      "id": "00000000-0000-0000-0001-000000000005",
+      "attributes": {
+        "status": "SETTLED",
+        "rawText": "TEST PAYER REF",
+        "description": "Test Payer",
+        "message": "a note a person typed",
+        "isCategorizable": false,
+        "holdInfo": null,
+        "roundUp": null,
+        "cashback": null,
+        "amount": { "currencyCode": "AUD", "value": "300.00", "valueInBaseUnits": 30000 },
+        "foreignAmount": null,
+        "cardPurchaseMethod": null,
+        "settledAt": "2026-01-09T23:30:00+11:00",
+        "createdAt": "2026-01-09T23:30:00+11:00",
+        "transactionType": null,
+        "note": null,
+        "performingCustomer": null,
+        "deepLinkURL": "up://transaction/test-5"
+      },
+      "relationships": {
+        "account": { "data": { "type": "accounts", "id": "00000000-0000-0000-0000-00000000000a" } },
+        "transferAccount": { "data": null },
+        "category": { "data": null },
+        "parentCategory": { "data": null },
+        "tags": { "data": [] },
+        "attachment": { "data": null }
+      }
+    }
+  ],
+  "links": { "prev": null, "next": null }
+}

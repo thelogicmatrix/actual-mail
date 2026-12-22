@@ -7,6 +7,7 @@
 | Trust alert-email extraction | 🟢 live | Parses Trust Bank transaction alerts into normalised rows. Four message families across a dozen patterns, three word orders for card spends |
 | UOB Singapore alert emails | 🔵 built | Parses funds transfers, PayNow, NETS QR and ATM withdrawals. A 12-hour clock, two-digit years and two field orders, every shape derived from real mail and pinned by a redacted fixture |
 | Wise API source | 🟢 live | Pulls Wise movements through the real API rather than mail |
+| Up Bank API source | 🔵 built | Pulls settled Up transactions, books them in AUD with the original foreign amount kept, and links moves between Up accounts and to a bank matched by `up-transfer:<text>`. Off without `UP_API_TOKEN` |
 | Unparsed invariant | 🟢 live | Every message parses, is ignored, or fails the run with `UNPARSED` and a non-zero exit. No silent skip |
 | CSV / JSONL output | 🟢 live | `--format csv\|jsonl`. CSV is consumable by YNAB, Firefly III, Beancount or a spreadsheet |
 | Deterministic row ids | 🟢 live | Hashed from source, raw reference and account, so re-runs are idempotent and two balances mapped to one Actual account cannot collapse into one row |

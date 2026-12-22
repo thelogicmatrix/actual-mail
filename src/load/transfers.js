@@ -23,6 +23,7 @@ export const WINDOW_MS = 2 * 60 * 1000;
 const ACCT_IN_PAYEE = /a\/c ending (\d{4})/i;
 
 export function namedAccount(row, mapping) {
+  if (row.source === 'up') return null;
   const m = ACCT_IN_PAYEE.exec(row.payee ?? '');
   // Only a key that is actually mapped counts. An unmapped four-digit group is somebody
   // else's account, not one of yours, and must stay an ordinary payee.
@@ -56,8 +57,9 @@ function isPair(a, b, mapping) {
 }
 
 export function pairRows(rows, mapping) {
-  // Pot moves already book as two-sided transfers through their own branch in loadRows.
-  const eligible = rows.filter((r) => r.type !== 'pot_transfer');
+  // Pot moves already book as two-sided transfers through their own branch in loadRows. Up rows have
+  // their own path too (up.js): Up says which rows are moves, so equal amounts mean nothing here.
+  const eligible = rows.filter((r) => r.type !== 'pot_transfer' && r.source !== 'up');
   const candidates = new Map(
     eligible.map((a) => [a.id, eligible.filter((b) => isPair(a, b, mapping))]));
 

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as api from '@actual-app/api';
 import { loadRows, sgDay, inScope, fxDatesFor, splitUntracked, NO_INBOUND_ALERT, UNTRACKED } from '../src/load/load.js';
+import { UP_TRANSFER } from '../src/load/up.js';
 import { fetchRates, makeRateLookup, DEFAULT_MARKUP } from '../src/load/fx.js';
 import { ADJUST_PAYEE } from '../src/load/adopt.js';
 import { flushSink, holdSink, rowsToSend } from '../src/sink.js';
@@ -22,6 +23,7 @@ Reads one JSON object per line on stdin. Every setting comes from the environmen
   ACTUAL_MAIL_RECONCILED_THROUGH  YYYY-MM-DD  rows on or before this are skipped (required)
   ACTUAL_MAIL_DRY_RUN=1                       report what would be written, write nothing
   BASE_CURRENCY, FX_MARKUP                    see the README
+  UP_START_DATE                               YYYY-MM-DD, required when stdin carries Up rows
   SINK_URL, SINK_TOKEN, SINK_ACCESS_ID, SINK_ACCESS_SECRET
                                               optional: post the rows written to a JSON feed
 
@@ -73,6 +75,15 @@ const rows = readFileSync(0, 'utf8').trim().split('\n').filter(Boolean).map((lin
   if (Number.isNaN(new Date(row.date).getTime())) {
     console.error(`stdin line ${i + 1}: date is not a valid timestamp. The value is on stdout.`);
     local(`stdin line ${i + 1}: date "${row.date}"`);
+    process.exit(1);
+  }
+  // Only Up rows carry these two, and `charged` is the figure written, so it is held to the same rule.
+  if (row.charged !== undefined && !(AMOUNT.test(row.charged) && row.charged_currency)) {
+    console.error(`stdin line ${i + 1}: charged is not a plain decimal string with a charged_currency.`);
+    process.exit(1);
+  }
+  if (row.settled !== undefined && Number.isNaN(new Date(row.settled).getTime())) {
+    console.error(`stdin line ${i + 1}: settled is not a valid timestamp.`);
     process.exit(1);
   }
   return row;
@@ -133,6 +144,16 @@ if (reconciledThrough && reconciledThrough >= today) {
   process.exit(1);
 }
 
+// The day hand logging of Up stopped. An entry from before it must never be matched to an Up row, so
+// Up rows are not loaded without it. Under run.sh it comes from config.env, as the extract's does.
+const upStartDate = process.env.UP_START_DATE ?? '';
+if (rows.some((r) => r.source === 'up')
+  && (!/^\d{4}-\d{2}-\d{2}$/.test(upStartDate) || Number.isNaN(Date.parse(upStartDate)))) {
+  console.error('UP_START_DATE is not set to a date (YYYY-MM-DD), and stdin carries Up rows. Set it to '
+    + 'the date they were extracted with.');
+  process.exit(1);
+}
+
 // A licence with no account behind it. `no-inbound-alert:<key>` only does anything when `<key>`
 // is itself mapped: pairing resolves a payee-named account through the ordinary key first, so an
 // orphan licence is INERT — transfers into that account quietly go back to being ordinary spends
@@ -182,9 +203,9 @@ const faults = [];
 // Every legal prefixed key shape, and the list is closed. A key like `untraked:wise-aud` is not
 // a licence, so the ordinary `wise-aud` key beside it still resolves and the row is FX-converted
 // into an account it does not belong in. There is no fuzzy match for a typo, but there does not
-// need to be: three prefixes are legal and anything else is a mistake. Checked against the
+// need to be: four prefixes are legal and anything else is a mistake. Checked against the
 // constants the loader itself honours, so this cannot drift from them.
-const PREFIXES = ['pot:', NO_INBOUND_ALERT, UNTRACKED];
+const PREFIXES = ['pot:', NO_INBOUND_ALERT, UNTRACKED, UP_TRANSFER];
 const badPrefix = Object.keys(mapping)
   .filter((k) => k.includes(':') && !PREFIXES.some((p) => k.startsWith(p)));
 if (badPrefix.length) {
@@ -225,6 +246,15 @@ const untrackedWithValue = Object.keys(mapping)
 if (untrackedWithValue.length) {
   faults.push([`${untrackedWithValue.length} ${UNTRACKED} key(s) whose value must be null`,
     untrackedWithValue]);
+}
+
+// Empty text is contained in every description, so every bank transfer would match it. A key with no
+// account would leave the move an ordinary row while looking configured.
+const badUpTransfer = Object.keys(mapping)
+  .filter((k) => k.startsWith(UP_TRANSFER) && (!k.slice(UP_TRANSFER.length).trim() || !mapping[k]));
+if (badUpTransfer.length) {
+  faults.push([`${badUpTransfer.length} ${UP_TRANSFER} key(s) with no text to match or no account`,
+    badUpTransfer]);
 }
 
 if (faults.length) {
@@ -396,6 +426,32 @@ try {
     if (!dryRun) written.push(txn);
   };
 
+  // An Up row that may be a move between your own accounts, imported as ordinary. Named so the text
+  // for an `up-transfer:` key can be read off it.
+  const onPlainMove = ({ date, amount, payee }) =>
+    local(`UP ORDINARY ${date} ${String(amount).padStart(9)}  ${payee}`);
+
+  // A transfer entered by hand that an Up move was matched to. Both days are named, because a match
+  // can be up to a week apart. No WROTE line, for the reason given at onAdopt.
+  const onAdoptMove = ({ date, amount, from, to, hand }) =>
+    local(`${dryRun ? 'WOULD ADOPT' : 'ADOPTED'} MOVE ${date} ${String(amount).padStart(9)}  ${from} -> ${to}  `
+      + `${hand.id}, entered as ${hand.date}`);
+
+  // An Up move left alone because the budget holds something only a person can judge.
+  const MOVE_PROBLEM = {
+    unlinked: 'UP MOVE NOT LINKED', // its row is there as an ordinary transaction
+    mismatch: 'UP MOVE LINKED DIFFERENTLY', // linked, but to another account or for another amount
+    several: 'UP MOVE UNCLEAR', // more than one hand-entered transfer could be it
+  };
+  const onMoveProblem = ({ reason, ids, date, amount, payee }) =>
+    local(`${MOVE_PROBLEM[reason]} ${date} ${String(amount).padStart(9)}  ${payee}  ${ids.join(' ')}`);
+
+  // For the rehearsal only: transfers entered by hand in the week before the start date that equal a
+  // move in this run. Never matched, so nothing depends on this being read.
+  const onOldHand = ({ hand, from, to }) => {
+    if (dryRun) local(`UP HAND ENTRY BEFORE START ${hand.date} ${String(hand.amount).padStart(9)}  ${from} -> ${to}  ${hand.id}`);
+  };
+
   // Records every transaction this run actually wrote, as `WROTE <date> <imported_id>` on stdout,
   // after Actual accepted it. run.sh saves those lines as this run's manifest, the only safe input
   // to actual-mail-undo: the archive also holds rows earlier runs wrote. An imported_id is a hash,
@@ -410,9 +466,10 @@ try {
 
   const { imported, converted, skipped, alreadyPresent, untracked,
           transfers, transfersAlreadySeparate, transfersRelinked, mirrorsCleared,
-          ambiguous, adopted, adoptAmbiguous } = await loadRows(
+          ambiguous, adopted, adoptAmbiguous, withinAccount, plainMoves, moveProblems } = await loadRows(
     rows, mapping, dryRun ? sink : recorder, rateLookup,
-    { reconciledThrough, transferPayeeFor, onTransfer, onDelete, onAdopt, correctionPayees });
+    { reconciledThrough, transferPayeeFor, onTransfer, onDelete, onAdopt, onPlainMove,
+      onAdoptMove, onMoveProblem, onOldHand, upStartDate, correctionPayees });
 
   const tail = `${converted ? `, ${converted} FX-estimated` : ''}`
     + `${skipped ? `, ${skipped} skipped as reconciled` : ''}`
@@ -426,6 +483,10 @@ try {
     // nothing new was written, an existing transaction was claimed.
     + `${adopted ? `, ${adopted} adopted` : ''}`
     + `${transfers ? `, ${transfers} transfer(s)` : ''}`
+    // Rows that may be moves between your own accounts, with nothing in the mapping to say so.
+    + `${plainMoves ? `, ${plainMoves} Up move(s) imported as ordinary` : ''}`
+    // Halves of a move between two Up accounts that share one Actual account. Not written.
+    + `${withinAccount ? `, ${withinAccount} within one account` : ''}`
     // A relink DELETED a transaction that was already in the budget, which is the only
     // destructive thing this tool does. It gets its own count rather than hiding inside
     // the transfer count, because "2 transfers" and "2 transfers, one of which replaced a
@@ -459,6 +520,7 @@ try {
   // amounts they carry are budget data. Each one is still on stdout, as its DRY or WROTE line.
   // "Ambiguously" covers both directions: one row against two hand entries, and two rows
   // against one.
+  if (moveProblems) console.error(`notice: ${moveProblems} Up move(s) need a look, listed on the host`);
   if (adoptAmbiguous) {
     console.error(`notice: ${adoptAmbiguous} incoming row(s) matched hand entries ambiguously, `
       + `${dryRun ? 'would be written' : 'written'} as new`);

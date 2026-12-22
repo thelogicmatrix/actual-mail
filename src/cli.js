@@ -2,6 +2,7 @@ import { parseArgs } from 'node:util';
 import { fetchMessages } from './imap.js';
 import parsers from './parsers/index.js';
 import { fetchWise } from './sources/wise.js';
+import { fetchUp, listUpAccounts } from './sources/up.js';
 import { toCsv, toJsonl } from './output.js';
 
 export async function collect(messages, parse) {
@@ -34,14 +35,15 @@ export async function collect(messages, parse) {
   return { rows, unparsed, ignored };
 }
 
-const USAGE = `actual-mail — bank alert emails and Wise -> normalised transaction rows
+const USAGE = `actual-mail — bank alert emails, Wise and Up -> normalised transaction rows
 
 Usage: actual-mail [options]
 
   --since <date>     only fetch from this date (ISO, e.g. 2026-07-01)
   --wise-since <date>  the Wise source's own window, overriding --since for Wise only
   --format csv|jsonl output format (default csv)
-  --source all|<parser-id>|wise   (ids: ${parsers.map((p) => p.id).join(', ')}, wise)
+  --source all|<parser-id>|wise|up   (ids: ${parsers.map((p) => p.id).join(', ')}, wise, up)
+  --up-accounts      list your Up accounts as mapping.json keys, and exit
   --help
 
 Rows go to stdout. Unrecognised messages are reported on stderr and set a
@@ -49,7 +51,7 @@ non-zero exit code — parsed rows are still emitted.
 `;
 
 // `fetchers` is the seam the tests use to see which window each source was asked for.
-export async function main(argv = process.argv.slice(2), fetchers = { fetchMessages, fetchWise }) {
+export async function main(argv = process.argv.slice(2), fetchers = { fetchMessages, fetchWise, fetchUp }) {
   let values;
   try {
     ({ values } = parseArgs({ args: argv, options: {
@@ -57,6 +59,7 @@ export async function main(argv = process.argv.slice(2), fetchers = { fetchMessa
       'wise-since': { type: 'string' },
       format: { type: 'string', default: 'csv' },
       source: { type: 'string', default: 'all' },
+      'up-accounts': { type: 'boolean', default: false },
       help: { type: 'boolean', default: false },
     } }));
   } catch (e) {
@@ -75,12 +78,24 @@ ${USAGE}`);
 
   if (values.help) { process.stdout.write(USAGE); return; }
 
+  if (values['up-accounts']) {
+    try {
+      for (const a of await listUpAccounts(process.env.UP_API_TOKEN)) {
+        process.stdout.write(`${a.key}  ${a.type}  ${a.ownership}  ${a.name}\n`);
+      }
+    } catch (e) {
+      process.stderr.write(`${e.message}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   // The line above handled the ONE rename anybody had thought of, and left the general case open:
   // `--source dbs` matched no parser, skipped the Wise branch, wrote a bare CSV header and exited
   // 0. run.sh then saw no rows, cleared its alert state and beat the heartbeat UP — a total feed
   // outage reported as healthy, off a one-character mistake. Parser ids are a contributor-supplied
   // namespace now, so a typo is likelier than it was when there were two fixed literals.
-  const sources = ['all', 'wise', ...parsers.map((p) => p.id)];
+  const sources = ['all', 'wise', 'up', ...parsers.map((p) => p.id)];
   if (!sources.includes(values.source)) {
     process.stderr.write(`unknown --source "${values.source}" — expected one of: ${sources.join(', ')}\n`);
     process.exitCode = 1;
@@ -161,6 +176,17 @@ ${USAGE}`);
       wiseBalanceCents = reported;
     } catch (e) {
       failed.push(`wise: ${e.message}`);
+    }
+  }
+
+  // Up, on the same terms: no token means off. It takes its own start date and ignores --since, for
+  // the reason given at fetchUp.
+  if (values.source === 'up' || (values.source === 'all' && process.env.UP_API_TOKEN?.trim())) {
+    try {
+      rows.push(...await fetchers.fetchUp({
+        token: process.env.UP_API_TOKEN, startDate: process.env.UP_START_DATE }));
+    } catch (e) {
+      failed.push(`up: ${e.message}`);
     }
   }
 

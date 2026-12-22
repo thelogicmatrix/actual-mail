@@ -450,3 +450,32 @@ test('in one mixed batch only the card movements and the incoming transfers go',
   const out = rowsToSend(rows, rows.map((r) => txn(r)), SPEND_MAPPING);
   assert.deepEqual(out.map((r) => r.id), SPEND.map(([, r]) => r.id));
 });
+
+// --- Up: the original amount as the row's own, plus what the bank charged for it ---------------
+
+const UP = { id: 'u1', source: 'up', account: 'up-x', date: '2026-01-10T01:00:00.000Z', amount: '-40.00',
+  currency: 'USD', payee: 'Test Cafe', type: 'card', raw_ref: 'r', charged: '-61.20', charged_currency: 'AUD' };
+
+test('a foreign Up purchase sends the original amount and what Up charged', () => {
+  const sent = feedRow(UP);
+  assert.equal(sent.amount, 4000);
+  assert.equal(sent.currency, 'USD');
+  assert.deepEqual(sent.charged, { cents: 6120, currency: 'AUD' });
+  assert.equal(sent.kind, 'debit');
+});
+
+test('a row with nothing converted sends no charged field, so other sources are unchanged', () => {
+  assert.ok(!('charged' in feedRow({ ...UP, amount: '-61.20', currency: 'AUD' })));
+  assert.ok(!('charged' in feedRow({ ...UP, charged: undefined, charged_currency: undefined })));
+});
+
+test('a move between Up accounts is never sent, even when it was imported as an ordinary row', () => {
+  const row = { ...UP, type: 'own_transfer', amount: '20.00', currency: 'AUD', charged: '20.00' };
+  assert.deepEqual(rowsToSend([row], [{ imported_id: 'u1' }], { 'up-x': 'A' }), []);
+});
+
+test('an Up purchase beside an equal credit from another bank is still sent', () => {
+  const credit = { ...CARD, id: 'c1', account: 'card', date: UP.date, amount: '40.00', currency: 'USD', type: 'transfer_in' };
+  const sent = rowsToSend([UP, credit], [{ imported_id: 'u1' }], { 'up-x': 'A', card: 'B' });
+  assert.deepEqual(sent.map((r) => r.id), ['u1']);
+});
