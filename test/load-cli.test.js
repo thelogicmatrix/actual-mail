@@ -8,17 +8,18 @@
 // two cases that must run the whole thing swap the Actual client for a stub through a module
 // resolve hook (see STUB below); the alternative was a test seam in the money path itself, which
 // is an env-controlled `import()` in a tool that writes to a real budget.
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const BIN = fileURLToPath(new URL('../bin/actual-mail-load.js', import.meta.url));
 const TMP = mkdtempSync(join(tmpdir(), 'actual-mail-load-'));
+after(() => rmSync(TMP, { recursive: true, force: true }));
 
 // Carries a LIVE no-inbound-alert licence, not just a complete account list: the four-digit shape
 // test below has a happy path, and without a valid licence here nothing would fail if that test

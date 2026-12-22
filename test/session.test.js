@@ -1,11 +1,12 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readMapping } from '../src/session.js';
 
 const TMP = mkdtempSync(join(tmpdir(), 'actual-mail-session-'));
+after(() => rmSync(TMP, { recursive: true, force: true }));
 
 // The JSON parser's message quotes the input around the fault, and mapping.json holds account ids
 // and keys. stderr becomes an alert body, so it gets a fixed line and the parser's text is the

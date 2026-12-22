@@ -1,16 +1,17 @@
 // The tend entrypoint, run as a process with the Actual client swapped for a stub through a
 // module resolve hook (the same seam test/load-cli.test.js uses, for the same reason: no test
 // switch in the money path).
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const BIN = fileURLToPath(new URL('../bin/actual-mail-tend.js', import.meta.url));
 const TMP = mkdtempSync(join(tmpdir(), 'actual-mail-tend-'));
+after(() => rmSync(TMP, { recursive: true, force: true }));
 const ACCT = '00000000-0000-0000-0000-00000000000a';
 
 const MAPPING = join(TMP, 'mapping.json');

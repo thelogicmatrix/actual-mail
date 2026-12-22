@@ -3,7 +3,7 @@
 // two moving parts — loading the rules and applying them — are covered directly.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { applyLiterals, loadLiterals, shiftDates } from '../scripts/redact.js';
@@ -37,16 +37,22 @@ test('no rules is a no-op, not a crash', () => {
   assert.equal(applyLiterals('unchanged text', []), 'unchanged text');
 });
 
+function fixtureDir(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'redact-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
 // The state every contributor starts in. Empty array, not undefined and not a throw:
 // a missing private.local.json means structural redaction only, which still has to run.
-test('a missing private.local.json yields no rules rather than crashing', () => {
-  const rules = loadLiterals(join(mkdtempSync(join(tmpdir(), 'redact-')), 'private.local.json'));
+test('a missing private.local.json yields no rules rather than crashing', t => {
+  const rules = loadLiterals(join(fixtureDir(t), 'private.local.json'));
   assert.deepEqual(rules, []);
   assert.equal(applyLiterals('untouched', rules), 'untouched');
 });
 
-test('loads pattern, flags and replacement from the file', () => {
-  const path = join(mkdtempSync(join(tmpdir(), 'redact-')), 'private.local.json');
+test('loads pattern, flags and replacement from the file', t => {
+  const path = join(fixtureDir(t), 'private.local.json');
   writeFileSync(path, JSON.stringify({
     literals: [{ pattern: 'Some Pot', flags: 'gi', replacement: 'TEST POT' }],
   }));
@@ -57,14 +63,14 @@ test('loads pattern, flags and replacement from the file', () => {
 // Without 'g' a rule replaces only the first occurrence and the second copy of the
 // contributor's name ships. Both the absent and the present-but-non-global case: a bare
 // `flags || 'g'` fallback covers the first and silently misses the second.
-test('flags default to global', () => {
-  const path = join(mkdtempSync(join(tmpdir(), 'redact-')), 'private.local.json');
+test('flags default to global', t => {
+  const path = join(fixtureDir(t), 'private.local.json');
   writeFileSync(path, JSON.stringify({ literals: [{ pattern: 'Name', replacement: 'X' }] }));
   assert.equal(applyLiterals('Name and Name', loadLiterals(path)), 'X and X');
 });
 
-test('a non-global flags value still gets global, not just the first occurrence', () => {
-  const path = join(mkdtempSync(join(tmpdir(), 'redact-')), 'private.local.json');
+test('a non-global flags value still gets global, not just the first occurrence', t => {
+  const path = join(fixtureDir(t), 'private.local.json');
   writeFileSync(path, JSON.stringify({
     literals: [{ pattern: 'Jane Doe', flags: 'i', replacement: 'TEST USER' }],
   }));
